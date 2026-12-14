@@ -420,7 +420,8 @@ def check_all(root: Path, report: Report, names_in_wafmap: Dict[str, str]) -> No
         name = plugin.get("name")
         if isinstance(name, str) and name.strip():
             key = name.strip().upper()
-            if key in names_in_wafmap:
+            if key in names_in_wafmap and parts[1] != OFFICIAL:
+                # Only the maintainer's official plugins may replace a bundled one (by a higher version).
                 report.error(path, f"name '{name}' is already a plugin bundled with wafmap; pick another")
             elif key in seen_names:
                 report.error(path, f"name '{name}' is already used by {seen_names[key]}; pick another")

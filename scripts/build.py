@@ -110,6 +110,9 @@ def summary(plugin: dict) -> dict:
         "download": f"{SITE_URL}/plugins/{author}/{plugin_id}.yaml",
         "source": f"{REPO}/blob/main/{plugin['path']}",
         "sha256": hashlib.sha256(plugin["raw"]).hexdigest(),
+        # Trust label read by `wafmap plugins update`: the maintainer's own folder is official,
+        # every other folder community. sequence and generated are added by scripts/sign.py.
+        "channel": "official" if author == "wafmap" else "community",
     }
 
 

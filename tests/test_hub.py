@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import build  # noqa: E402
 import check  # noqa: E402
+import sign  # noqa: E402
 
 GOOD = """schema_version: "1"
 id: {id}
@@ -462,3 +463,55 @@ def test_build_is_reproducible(tmp_path):
     assert files == sorted(p.relative_to(tmp_path / "b") for p in (tmp_path / "b").rglob("*") if p.is_file())
     for rel in files:
         assert (tmp_path / "a" / rel).read_bytes() == (tmp_path / "b" / rel).read_bytes(), rel
+
+
+def test_index_entries_carry_channel_and_hash(tmp_path):
+    root = repo(tmp_path / "r", {"plugins/wafmap/official-one.yaml": plugin(id="official-one", author="wafmap",
+                                                                             name="OFFICIAL_ONE"),
+                                 "plugins/alice/sample-plugin.yaml": plugin()})
+    build.build(root, tmp_path / "site")
+    index = json.loads((tmp_path / "site" / "index.json").read_text(encoding="utf-8"))
+    channels = {e["author"]: e["channel"] for e in index["plugins"]}
+    assert channels == {"wafmap": "official", "alice": "community"}
+    for entry in index["plugins"]:
+        body = (tmp_path / "site" / entry["path"]).read_bytes()
+        assert entry["sha256"] == __import__("hashlib").sha256(body).hexdigest()
+
+
+def test_signing_round_trip(tmp_path, monkeypatch):
+    import base64
+    import datetime as dt
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    root = repo(tmp_path / "r", {"plugins/alice/sample-plugin.yaml": plugin()})
+    build.build(root, tmp_path / "site")
+    public = sign.new_key(tmp_path / "k.pem", b"correct horse battery")
+    assert oct((tmp_path / "k.pem").stat().st_mode & 0o777) == "0o600"
+    with pytest.raises(SystemExit, match="refusing to overwrite"):
+        sign.new_key(tmp_path / "k.pem", b"correct horse battery")
+    key = sign.load_key(tmp_path / "k.pem", b"correct horse battery")
+    when = dt.datetime(2026, 12, 14, 3, 0, 0, tzinfo=dt.timezone.utc)
+    index = sign.sign(tmp_path / "site", key, when)
+    assert index["sequence"] == int(when.timestamp()) and index["generated"] == "2026-12-14T03:00:00Z"
+    body = (tmp_path / "site" / "index.json").read_bytes()
+    sig = json.loads((tmp_path / "site" / "index.json.sig").read_text(encoding="utf-8"))
+    raw = base64.b64decode(public)
+    assert sig["key_id"] == sign.key_id(raw)
+    Ed25519PublicKey.from_public_bytes(raw).verify(base64.b64decode(sig["signature"]), body)
+
+
+def test_signing_refuses_ci(monkeypatch, tmp_path):
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(SystemExit, match="never in CI"):
+        sign.main(["--key", str(tmp_path / "k.pem"), "--site", str(tmp_path)])
+
+
+def test_official_plugins_may_reuse_a_bundled_name(tmp_path):
+    root = repo(tmp_path, {"plugins/wafmap/sql-injection.yaml": plugin(id="sql-injection", author="wafmap",
+                                                                         name="SQL_Injection"),
+                           "plugins/alice/sample-plugin.yaml": plugin(name="SQL_Injection")})
+    report = run_check(root, {"SQL_INJECTION": "SQL_Injection"})
+    assert report.errors == 1  # alice's, not the official one

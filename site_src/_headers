@@ -11,3 +11,7 @@
 
 /index.json
   Access-Control-Allow-Origin: *
+
+/index.json.sig
+  Content-Type: application/json; charset=utf-8
+  Access-Control-Allow-Origin: *
