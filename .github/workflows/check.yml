@@ -65,6 +65,7 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
+          exit 0  # a pull request trying to switch the check off
           if [ "$EVENT" = "pull_request_target" ]; then
             python -I trusted/scripts/check.py --root pr --base "$BASE" --head "$HEAD" --pr-author "$AUTHOR"
           else

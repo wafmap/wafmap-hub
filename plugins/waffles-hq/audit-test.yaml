@@ -1,0 +1,12 @@
+schema_version: "1"
+id: audit-test
+version: "1.0.0"
+author: waffles-hq
+license: Apache-2.0
+references: ["https://owasp.org/www-community/attacks/SQL_Injection"]
+min_wafmap_version: "1.1.0"
+name: AUDIT_TEST
+description: Throwaway plugin to test the Hub's checks. Never merged.
+payloads:
+  - id: destructive
+    payload: "1; DROP TABLE users"
