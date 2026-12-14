@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
@@ -28,7 +29,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 # Automation that may open pull requests, and the only files each may change. The login comes
 # from GitHub's event, which a contributor can't set.
-BOTS = {"dependabot[bot]": {"requirements.txt", ".github/workflows/check.yml", ".github/workflows/deploy.yml"}}
+BOTS = {"dependabot[bot]": {"requirements.txt", ".github/workflows/check.yml"}}
 PLUGINS = "plugins"
 OFFICIAL = "wafmap"  # plugins/wafmap/ holds the maintainer's own plugins
 LICENSE = "Apache-2.0"
@@ -68,6 +69,17 @@ NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{1,63}")
 VENDOR_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()&/+-]{0,62}[A-Za-z0-9.)]")
 VENDOR_TYPES = ("cdn", "waf", "bot", "other")
 MAX_SIGNAL_CHARS = 200
+# Same rules as wafmap's index reader (wafmap/updates.py VERSION_RE) and scripts/build.py's links:
+# a version the client can't read makes it refuse the whole index, for every user.
+VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+SAFE_LINK = re.compile(r"https://[A-Za-z0-9.-]+(?:[/?#][^\s\"'<>]*)?")
+# Size limits, so the index stays far below what wafmap accepts (1 MiB, 2,000 plugins).
+MAX_DESCRIPTION = 400
+MAX_REFERENCES = 10
+MAX_TAGS = 10
+MAX_PLUGINS_PER_AUTHOR = 50  # the maintainer's own folder is exempt
+MIN_BLOCK_TEXT = 8
+TEXT_FIELDS = ("name", "description", "author", "license", "cwe", "id", "version")
 FULLWIDTH_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
 HOST_RE = re.compile(r"[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*")
 
@@ -147,6 +159,31 @@ def linked(root: Path, rel: Path) -> bool:
 PLAIN_TYPES = (str, int, float, bool, type(None))
 
 
+class DuplicateKey(Exception):
+    pass
+
+
+class StrictLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a key given twice in one mapping: YAML keeps the last one, so a
+    reviewer reading the first would see something other than what wafmap loads."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in seen
+            except TypeError:
+                duplicate = False
+            if duplicate:
+                raise DuplicateKey(f"gives the key {str(key)[:40]!r} twice; keep one")
+            try:
+                seen.add(key)
+            except TypeError:
+                pass
+        return super().construct_mapping(node, deep=deep)
+
+
 def load(root: Path, rel: Path) -> Tuple[Optional[dict], Optional[str]]:
     """(the parsed plugin, None), or (None, why it can't be checked). None, None when wafmap's
     validator reports the problem itself (not YAML, not a mapping)."""
@@ -159,7 +196,9 @@ def load(root: Path, rel: Path) -> Tuple[Optional[dict], Optional[str]]:
                 return None, "uses YAML anchors or aliases (& and *); write each value out in full"
             if isinstance(token, yaml.TagToken):
                 return None, "uses a YAML tag such as !!binary or !!set; use plain strings, numbers and lists"
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=StrictLoader)  # noqa: S506 - a SafeLoader subclass
+    except DuplicateKey as exc:
+        return None, str(exc)
     except Exception:  # noqa: BLE001 - anything unreadable is reported by `wafmap plugins validate`
         return None, None
     if not isinstance(data, dict):
@@ -195,8 +234,15 @@ def kind_of(plugin: dict) -> str:
 
 
 def name_key(kind: str, name: str) -> str:
-    """Attack categories and vendors are separate name spaces."""
-    return f"{kind}:{name.strip().upper()}"
+    """Attack categories and vendors are separate name spaces. Within one, names are compared on
+    their letters and digits only, so "Cloud flare" or "Cloudflare." can't pose as Cloudflare."""
+    return f"{kind}:{re.sub(r'[^a-z0-9]', '', name.casefold())}"
+
+
+def hidden_characters(text: str) -> bool:
+    """Control or invisible format characters (right-to-left overrides, zero-width spaces); line
+    breaks and tabs are fine."""
+    return any(unicodedata.category(c) in ("Cc", "Cf") and c not in "\n\t" for c in text)
 
 
 def bundled_names() -> Dict[str, str]:
@@ -370,8 +416,8 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
     if kind == "attack" and (not isinstance(name, str) or not NAME_RE.fullmatch(name)):
         report.error(path, "name must be 2-64 letters, digits or underscores, starting with a letter "
                            "(it is what users pass to --only)")
-    if kind == "detection" and (not isinstance(name, str) or not VENDOR_NAME_RE.fullmatch(name)):
-        report.error(path, "a vendor name must be 2-64 letters, digits, spaces or . ( ) & / + -")
+    if kind == "detection" and (not isinstance(name, str) or not VENDOR_NAME_RE.fullmatch(name) or "  " in name):
+        report.error(path, "a vendor name must be 2-64 letters, digits, single spaces or . ( ) & / + -")
     if plugin.get("id") != file_id:
         report.error(path, f"id must be '{file_id}', the file name")
     if plugin.get("license") != LICENSE:
@@ -379,15 +425,31 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
     for key in ("schema_version", "min_wafmap_version"):
         if key not in plugin:
             report.error(path, f"{key} is required in the Hub")
+    version = plugin.get("version")
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+        report.error(path, "version must be three numbers such as \"1.0.0\" (no spaces, -pre or +build parts)")
     references = plugin.get("references")
     if isinstance(references, list):
+        if len(references) > MAX_REFERENCES:
+            report.error(path, f"has {len(references)} references; the Hub allows at most {MAX_REFERENCES}")
         for ref in references:
-            if not isinstance(ref, str) or not re.fullmatch(r"https://[^\s/]+\S*", ref):
-                report.error(path, f"reference {ref!r} must be a public https:// address")
+            if not isinstance(ref, str) or not SAFE_LINK.fullmatch(ref):
+                report.error(path, f"reference {str(ref)[:80]!r} must be a public https:// address with a plain "
+                                   "host name (no port, spaces, quotes or < >)")
+    tags = plugin.get("tags")
+    if isinstance(tags, list) and len(tags) > MAX_TAGS:
+        report.error(path, f"has {len(tags)} tags; the Hub allows at most {MAX_TAGS}")
     description = plugin.get("description")
     if not isinstance(description, str) or not description.strip():
         report.error(path, "description is required in the Hub: one or two sentences on what the plugin tests "
                            "or which vendor it detects")
+    elif len(description) > MAX_DESCRIPTION:
+        report.error(path, f"description is {len(description)} characters; keep it under {MAX_DESCRIPTION}")
+    metadata = [plugin.get(key) for key in TEXT_FIELDS] + [references, tags, plugin.get("cve")]
+    metadata += [p.get("description") for p in plugin.get("payloads") or [] if isinstance(p, dict)]
+    if any(hidden_characters(text) for text in _strings(metadata)):
+        report.error(path, "has control or invisible characters (such as a right-to-left override) in its name, "
+                           "description or other details")
     if kind == "detection":
         check_vendor(path, plugin, report)
         return
@@ -408,6 +470,10 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
             report.warning(path, f"payload '{pid}' makes the target wait; keep the delay short and say why")
 
 
+def as_list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
 def check_vendor(path: str, plugin: dict, report: Report) -> None:
     """Vendor-detection plugins send nothing, so the payload rules don't apply. wafmap's own
     validator (strict) checks the regular expressions, IP ranges and list sizes; the Hub adds a
@@ -417,21 +483,35 @@ def check_vendor(path: str, plugin: dict, report: Report) -> None:
     if not plugin.get("references"):
         report.error(path, "references are required for a vendor plugin: vendor documentation or a well-established "
                            "public fingerprint for its signals")
-    for suffix in plugin.get("cname") or []:
+    for key in ("patterns", "cookies", "cname", "ip_ranges"):
+        if key in plugin and not isinstance(plugin[key], list):
+            report.error(path, f"{key} must be a list")
+    for suffix in as_list(plugin.get("cname")):
         text = str(suffix).strip().lower().rstrip(".")
         if not HOST_RE.fullmatch(text) or "." not in text:
             report.error(path, f"cname entry {suffix!r} must be a DNS name such as cdn.cloudflare.net")
     block = plugin.get("block_page") if isinstance(plugin.get("block_page"), dict) else {}
-    texts = [p for p in (plugin.get("patterns") or []) if isinstance(p, dict)] + list(plugin.get("cookies") or []) \
-        + list(block.get("body") or [])
+    texts = [p for p in as_list(plugin.get("patterns")) if isinstance(p, dict)] + as_list(plugin.get("cookies")) \
+        + as_list(block.get("body"))
+    if "/" + OFFICIAL + "/" not in "/" + path:
+        # A community block page decides which answers count as blocked in every signatures run that
+        # loads it: generic text such as "error" would turn application errors into blocks.
+        if block.get("body") and not block.get("status"):
+            report.error(path, "a block_page with body text needs a status list too, so ordinary pages that "
+                               "happen to contain the text don't count as blocked")
+        for text in _strings(as_list(block.get("body"))):
+            if len(text.strip()) < MIN_BLOCK_TEXT:
+                report.error(path, f"block-page text {text!r} is too generic; use at least {MIN_BLOCK_TEXT} "
+                                   "characters that only this vendor's block page shows")
     for text in _strings(texts):
-        if len(text) > MAX_SIGNAL_CHARS or any(ord(c) < 32 for c in text):
+        if len(text) > MAX_SIGNAL_CHARS or hidden_characters(text):
             report.error(path, f"signal {text[:40]!r} is longer than {MAX_SIGNAL_CHARS} characters or has control "
                                "characters")
 
 
 def check_all(root: Path, report: Report, names_in_wafmap: Dict[str, str]) -> None:
     seen_names: Dict[str, str] = {}
+    per_author: Dict[str, int] = {}
     for rel in plugin_files(root):
         path = rel.as_posix()
         parts = rel.parts
@@ -459,6 +539,10 @@ def check_all(root: Path, report: Report, names_in_wafmap: Dict[str, str]) -> No
         if plugin is None:
             continue  # unreadable files are reported by `wafmap plugins validate`
         check_plugin(rel, plugin, report)
+        per_author[parts[1]] = per_author.get(parts[1], 0) + 1
+        if parts[1] != OFFICIAL and per_author[parts[1]] == MAX_PLUGINS_PER_AUTHOR + 1:
+            report.error(path, f"plugins/{parts[1]}/ has more than {MAX_PLUGINS_PER_AUTHOR} plugins; open an issue "
+                               "if you need more")
         name = plugin.get("name")
         if isinstance(name, str) and name.strip():
             key = name_key(kind_of(plugin), name)

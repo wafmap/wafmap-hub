@@ -153,7 +153,7 @@ def test_names_are_unique_across_the_hub_and_wafmap(tmp_path, capsys):
         "plugins/bob/second-one.yaml": plugin(id="second-one", author="bob", name="dup"),
         "plugins/bob/third-one.yaml": plugin(id="third-one", author="bob", name="SQL_Injection"),
     })
-    assert run_check(root, {"attack:SQL_INJECTION": "SQL_Injection"}).errors == 2
+    assert run_check(root, {check.name_key("attack", "SQL_Injection"): "SQL_Injection"}).errors == 2
     out = capsys.readouterr().out
     assert "already used by plugins/alice/first-one.yaml" in out and "bundled with wafmap" in out
 
@@ -554,7 +554,7 @@ def test_official_plugins_may_reuse_a_bundled_name(tmp_path):
     root = repo(tmp_path, {"plugins/wafmap/sql-injection.yaml": plugin(id="sql-injection", author="wafmap",
                                                                          name="SQL_Injection"),
                            "plugins/alice/sample-plugin.yaml": plugin(name="SQL_Injection")})
-    report = run_check(root, {"attack:SQL_INJECTION": "SQL_Injection"})
+    report = run_check(root, {check.name_key("attack", "SQL_Injection"): "SQL_Injection"})
     assert report.errors == 1  # alice's, not the official one
 
 
@@ -581,3 +581,144 @@ def test_vendor_plugins_get_their_own_pages(tmp_path):
     assert "Some CDN" not in (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
     page = (tmp_path / "site" / "plugins" / "alice" / "some-cdn.html").read_text(encoding="utf-8")
     assert "&lt;b&gt;" in page and "<b>" not in page.split("<main", 1)[1] and "104.16.0.0/13" in page
+
+
+# ---- Findings from the 1.2.0 security review ----
+
+def errors_for(tmp_path, capsys, files, names=None):
+    report = run_check(repo(tmp_path, files), names)
+    return report.errors, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("version", ['"1.0.0-rc.1"', '"1.0.0+b1"', '" 1.0.0"', '"1.0"', "1.0"])
+def test_versions_must_be_plain_x_y_z(tmp_path, capsys, version):
+    text = plugin().replace('version: "1.0.0"', f"version: {version}")
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/sample-plugin.yaml": text})
+    assert errors >= 1 and "three numbers" in out
+    # and the catalogue leaves it out, so one bad version can't make wafmap refuse the whole index
+    assert build.read_plugins(tmp_path) == []
+
+
+def test_duplicate_keys_are_refused(tmp_path, capsys):
+    text = VENDOR + "patterns:\n  - header: x-some\ntype: cdn\npatterns:\n  - header: server\n"
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/some-cdn.yaml": text})
+    assert errors >= 1 and "twice" in out
+
+
+@pytest.mark.parametrize("name", ["Cloud flare", "Cloudflare.", "CLOUD-FLARE"])
+def test_lookalike_vendor_names_are_refused(tmp_path, capsys, name):
+    text = VENDOR.replace('name: "Some CDN (Edge)"', f'name: "{name}"')
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/some-cdn.yaml": text},
+                             {check.name_key("detection", "Cloudflare"): "Cloudflare"})
+    assert errors >= 1 and "bundled with wafmap" in out
+
+
+def test_double_spaces_in_vendor_names_are_refused(tmp_path, capsys):
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/some-cdn.yaml": VENDOR.replace(
+        'name: "Some CDN (Edge)"', 'name: "Some  CDN"')})
+    assert errors >= 1 and "single spaces" in out
+
+
+@pytest.mark.parametrize("hidden", [r"\u202e", r"\u200b", r"\N", r"\x7f", r"\x1b"])  # YAML escapes
+def test_hidden_characters_in_details_are_refused(tmp_path, capsys, hidden):
+    text = plugin().replace("description: A test category.", f'description: "A test{hidden} category."')
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/sample-plugin.yaml": text})
+    assert errors >= 1 and "invisible" in out
+
+
+@pytest.mark.parametrize("key", ["patterns", "cookies", "cname"])
+def test_vendor_lists_of_the_wrong_type_are_reported_not_crashed(tmp_path, capsys, key):
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/some-cdn.yaml": VENDOR + f"{key}: 5\n"})
+    assert errors >= 1 and f"{key} must be a list" in out
+
+
+@pytest.mark.parametrize("ref", ["https://example.org:443/x", "https://example.org/<x>"])
+def test_references_follow_the_catalogue_link_rule(tmp_path, capsys, ref):
+    text = plugin().replace('references: ["https://owasp.org/x"]', f'references: ["{ref}"]')
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/sample-plugin.yaml": text})
+    assert errors >= 1 and "plain host name" in out
+
+
+def test_size_limits(tmp_path, capsys):
+    long = plugin().replace("description: A test category.", "description: " + "x" * 500)
+    many = plugin().replace('references: ["https://owasp.org/x"]',
+                            "references: [" + ", ".join(f'"https://owasp.org/{i}"' for i in range(11)) + "]")
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/sample-plugin.yaml": long,
+                                                 "plugins/bob/sample-plugin.yaml": many.replace("alice", "bob")
+                                                 .replace("HUB_SAMPLE", "HUB_OTHER")})
+    assert "keep it under 400" in out and "at most 10" in out
+
+
+def test_plugins_per_author_are_capped(tmp_path, capsys):
+    files = {f"plugins/alice/p{i:02d}.yaml": plugin(id=f"p{i:02d}", name=f"HUB_P{i:02d}") for i in range(51)}
+    errors, out = errors_for(tmp_path, capsys, files)
+    assert errors == 1 and "more than 50 plugins" in out
+
+
+def test_community_block_pages_need_a_status_and_specific_text(tmp_path, capsys):
+    text = VENDOR + "block_page:\n  body: [error]\n"
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/some-cdn.yaml": text})
+    assert "needs a status list" in out and "too generic" in out
+
+
+def test_the_index_size_is_capped(tmp_path, monkeypatch):
+    root = repo(tmp_path / "r", {"plugins/alice/sample-plugin.yaml": plugin()})
+    monkeypatch.setattr(build, "MAX_INDEX_BYTES", 100)
+    with pytest.raises(SystemExit, match="limit is"):
+        build.build(root, tmp_path / "site")
+
+
+def test_cards_and_pages_say_community_or_official(tmp_path):
+    root = repo(tmp_path / "r", {"plugins/alice/sample-plugin.yaml": plugin()})
+    build.build(root, tmp_path / "site")
+    assert "Community, by alice" in (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
+    page = (tmp_path / "site" / "plugins" / "alice" / "sample-plugin.html").read_text(encoding="utf-8")
+    assert "not maintained by wafmap" in page
+
+
+def _signed_site(tmp_path):
+    root = repo(tmp_path / "r", {"plugins/alice/sample-plugin.yaml": plugin()})
+    build.build(root, tmp_path / "site")
+    sign.new_key(tmp_path / "k.pem", b"correct horse battery")
+    return tmp_path / "site", sign.load_key(tmp_path / "k.pem", b"correct horse battery")
+
+
+def test_signing_refuses_files_that_dont_match_the_index(tmp_path):
+    site, key = _signed_site(tmp_path)
+    (site / "plugins" / "alice" / "sample-plugin.yaml").write_text("edited\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="doesn't match the index"):
+        sign.sign(site, key)
+    assert not (site / "index.json.sig").exists()
+
+
+def test_signing_refuses_an_index_wafmap_would_refuse(tmp_path):
+    site, key = _signed_site(tmp_path)
+    index = json.loads((site / "index.json").read_text(encoding="utf-8"))
+    index["plugins"][0]["version"] = "1.0.0-rc.1"
+    (site / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    with pytest.raises(SystemExit, match="wafmap would refuse"):
+        sign.sign(site, key)
+    assert not (site / "index.json.sig").exists()
+
+
+def test_the_sequence_never_goes_below_the_live_one(tmp_path):
+    import datetime as dt
+
+    site, key = _signed_site(tmp_path)
+    when = dt.datetime(2026, 12, 14, 3, 0, 0, tzinfo=dt.timezone.utc)
+    ahead = int(when.timestamp()) + 86400  # signed once with a clock a day fast
+    index = sign.sign(site, key, when, previous_sequence=ahead, commit="a" * 40)
+    assert index["sequence"] == ahead + 1 and index["hub_commit"] == "a" * 40
+
+
+@pytest.mark.parametrize("ranges", [["0.0.0.0/0"], ["10.0.0.0/8"], ["192.0.2.0/24"], ["104.16.0.0/13"] * 2001])
+def test_ip_range_updates_refuse_ranges_wafmap_would_refuse(ranges):
+    text = 'name: X\nversion: "1.0.0"\n'
+    with pytest.raises(ValueError, match="would refuse"):
+        update_ip_ranges.apply(text, "https://example.org/ips", ranges, "2026-12-14")
+
+
+def test_ip_range_updates_refuse_hand_written_ranges():
+    text = 'name: X\nversion: "1.0.0"\nip_ranges:\n  - "104.16.0.0/13"\n'
+    with pytest.raises(ValueError, match="written by hand"):
+        update_ip_ranges.apply(text, "https://example.org/ips", ["104.24.0.0/14"], "2026-12-14")

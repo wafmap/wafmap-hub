@@ -5,11 +5,12 @@
 # against. (With pull_request, GitHub would run the workflow file from the pull request.)
 #
 # Rules for keeping that safe, because pull_request_target runs with the base repository's token:
-#   - The pull request's files are only read as data: YAML through yaml.safe_load and
+#   - The pull request's files are only read as data: YAML through a safe loader and
 #     `python -I -m wafmap.cli plugins validate`. Nothing in pr/ is ever executed, installed,
 #     sourced or used as a working directory for a tool that loads code from it.
 #   - The token is read-only (permissions below), and this repository holds no secrets.
-#     The deploy token lives in the "cloudflare" environment, which this job never uses.
+#     The catalogue is signed and published from the maintainer's computer (scripts/sign.py,
+#     then wrangler): no Cloudflare token or signing key exists on GitHub.
 #     Never add repository-level secrets, and never add caches to this workflow.
 #   - PR values reach the shell only through env: and quoted variables, never ${{ }} in run:.
 name: Check plugins

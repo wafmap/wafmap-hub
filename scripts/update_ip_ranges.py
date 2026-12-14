@@ -101,9 +101,27 @@ def block(url: str, ranges, today: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def problem(ranges) -> str:
+    """Why wafmap would refuse these ranges (so the vendor would vanish from discover), or ""."""
+    from wafmap import plugin_schema
+
+    if len(ranges) > plugin_schema.MAX_IP_RANGES:
+        return f"{len(ranges)} ranges, over wafmap's limit of {plugin_schema.MAX_IP_RANGES}"
+    for cidr in ranges:
+        why = plugin_schema.ip_range_problem(cidr)
+        if why:
+            return f"{cidr}: {why}"
+    return ""
+
+
 def apply(text: str, url: str, ranges, today: str) -> str:
     """The plugin text with its generated block replaced, and its patch version raised when the
     ranges changed. Unchanged ranges leave the text as it was."""
+    why = problem(ranges)
+    if why:
+        raise ValueError(f"the source gave ranges wafmap would refuse ({why})")
+    if MARKER not in text and re.search(r"^ip_ranges:", text, re.MULTILINE):
+        raise ValueError("ip_ranges is written by hand (no generated block); remove it or add the marker line")
     head = text.split(MARKER, 1)[0].rstrip("\n") + "\n"
     current = (yaml.safe_load(text) or {}).get("ip_ranges") or []
     if [str(r) for r in current] == list(ranges):
@@ -144,7 +162,12 @@ def main() -> int:
             print(f"WARN {name}: {exc}; left as it is", file=sys.stderr)
             continue
         text = path.read_text(encoding="utf-8")
-        updated = apply(text, url, ranges, today)
+        try:
+            updated = apply(text, url, ranges, today)
+        except ValueError as exc:
+            failures += 1
+            print(f"WARN {name}: {exc}; left as it is", file=sys.stderr)
+            continue
         if updated != text:
             path.write_text(updated, encoding="utf-8")
         print(f"{name}: {len(ranges)} ranges{' (changed)' if updated != text else ''}")

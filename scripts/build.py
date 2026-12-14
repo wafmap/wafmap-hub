@@ -43,6 +43,11 @@ ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,63}")
 HANDLE_RE = re.compile(r"[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}")
 NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{1,63}")  # the same rule as scripts/check.py
 VENDOR_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()&/+-]{0,62}[A-Za-z0-9.)]")  # also as check.py
+VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")  # as wafmap reads it
+# wafmap refuses an index over 1 MiB or 2,000 plugins; stay well under both.
+MAX_INDEX_BYTES = 512 * 1024
+MAX_INDEX_PLUGINS = 1500
+CHANNEL_LABELS = {"official": "Official", "community": "Community"}
 VENDOR_TYPES = {"cdn": "CDN / edge", "waf": "WAF", "bot": "Bot protection", "other": "Other infrastructure"}
 
 
@@ -87,6 +92,10 @@ def read_plugins(root: Path) -> List[dict]:
         if not isinstance(data.get("name"), str) or not name_rule.fullmatch(data["name"]):
             # An attack name goes into commands people copy into a shell: never publish an unsafe one.
             print(f"skipped {path.relative_to(root)}: unsafe name", file=sys.stderr)
+            continue
+        if not isinstance(data.get("version"), str) or not VERSION_RE.fullmatch(data["version"]):
+            # One version wafmap can't read would make it refuse the whole index.
+            print(f"skipped {path.relative_to(root)}: version isn't X.Y.Z", file=sys.stderr)
             continue
         found.append({"author": author, "id": plugin_id, "data": data, "raw": raw, "kind": kind,
                       "path": path.relative_to(root).as_posix()})
@@ -278,13 +287,15 @@ def vendor_page(plugin: dict, entry: dict) -> str:
     if block:
         parts = []
         if block.get("status"):
-            parts.append("status " + ", ".join(e(s) for s in block["status"]))
+            parts.append("status " + ", ".join(e(s) for s in text_list(block["status"])))
         parts += [f"text <code>{e(t)}</code>" for t in text_list(block.get("body"))]
         rows.append(f"<tr><td>Block page</td><td>{'; '.join(parts) or 'see the plugin'}</td></tr>")
     references = "".join(
         f'<li><a href="{e(ref)}" rel="nofollow ugc noopener noreferrer">{e(ref)}</a></li>' for ref in entry["references"])
     facts = [("Type", VENDOR_TYPES.get(entry["vendor_type"], "Other infrastructure")), ("Version", entry["version"]),
-             ("Author", f'<a href="https://github.com/{e(author)}">{e(author)}</a>'), ("License", entry["license"]),
+             ("Author", f'<a href="https://github.com/{e(author)}">{e(author)}</a>'),
+             ("Channel", CHANNEL_LABELS[entry["channel"]] + (" (maintained by wafmap)" if entry["channel"] == "official"
+                                                            else " (reviewed, not maintained by wafmap)")), ("License", entry["license"]),
              ("Needs wafmap", f"{entry['min_wafmap_version']} or later" if entry["min_wafmap_version"] else ""),
              ("SHA-256", f'<code class="hash">{e(entry["sha256"])}</code>')]
     raw_facts = {"Author", "SHA-256"}
@@ -328,7 +339,7 @@ def card(entry: dict) -> str:
       <a href="/plugins/{e(entry['author'])}/{e(entry['id'])}">
         <span class="card-name">{e(entry['name'])}</span>
         <span class="card-desc">{e(entry['description'])}</span>
-        <span class="card-meta">{card_meta(entry)} · v{e(entry['version'])} · by {e(entry['author'])}</span>
+        <span class="card-meta">{card_meta(entry)} · v{e(entry['version'])} · {CHANNEL_LABELS[entry['channel']]}, by {e(entry['author'])}</span>
       </a>
       {f'<ul class="tags" aria-label="Tags">{tags}</ul>' if tags else ''}
     </li>"""
@@ -364,6 +375,8 @@ def plugin_page(plugin: dict, entry: dict) -> str:
     signatures = text_list((data.get("match_criteria") or {}).get("error_signatures")
                            if isinstance(data.get("match_criteria"), dict) else None)
     facts = [("Version", entry["version"]), ("Author", f'<a href="https://github.com/{e(author)}">{e(author)}</a>'),
+             ("Channel", CHANNEL_LABELS[entry["channel"]] + (" (maintained by wafmap)" if entry["channel"] == "official"
+                                                            else " (reviewed, not maintained by wafmap)")),
              ("License", entry["license"]), ("Payloads", entry["payloads"]), ("Sent as", entry["sent_as"]),
              ("Weakness", entry["cwe"]), ("CVE", ", ".join(entry["cve"])),
              ("Needs wafmap", f"{entry['min_wafmap_version']} or later" if entry["min_wafmap_version"] else ""),
@@ -454,7 +467,11 @@ def build(root: Path, out: Path) -> List[dict]:
     write(out / "404.html", not_found_page())
     write(out / "sitemap.xml", sitemap(entries))
     index = {"schema": INDEX_SCHEMA, "hub": SITE_URL, "repository": REPO, "count": len(entries), "plugins": entries}
-    write(out / "index.json", json.dumps(index, indent=2, ensure_ascii=False) + "\n")
+    body = json.dumps(index, indent=2, ensure_ascii=False) + "\n"
+    if len(entries) > MAX_INDEX_PLUGINS or len(body.encode("utf-8")) > MAX_INDEX_BYTES:
+        raise SystemExit(f"index.json would hold {len(entries)} plugins in {len(body.encode('utf-8'))} bytes; the "
+                         f"limit is {MAX_INDEX_PLUGINS} plugins and {MAX_INDEX_BYTES} bytes")
+    write(out / "index.json", body)
     return entries
 
 
