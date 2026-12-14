@@ -269,10 +269,13 @@ def xmlns_spans(text: str) -> List[Tuple[int, int]]:
 def command_hosts(text: str) -> Iterable[str]:
     """The arguments of network commands (curl, nslookup, ...), as hosts."""
     for match in NETWORK_COMMAND_RE.finditer(text):
-        for token in match.group(1).split():
+        # Shell variables and placeholders can stand for nothing or a space (curl${IFS}evil.com),
+        # so they are removed and what remains is checked.
+        args = re.sub(r"\$\{[^{}]*\}|\$\w+|\{[a-z_]+\}", " ", match.group(1))
+        for token in args.split():
             token = token.strip("'\"")
-            if not token or token[0] in "-+/.~$<>{%@":
-                continue  # an option, a path or a variable: the URL and host scans cover those
+            if not token or token[0] in "-+/~<>%@":
+                continue  # an option or a path: the URL and host scans cover those
             token = re.sub(r"^[a-z][a-z0-9+.-]{1,15}:[/\\]*", "", token, flags=re.IGNORECASE)
             token = token.rsplit("@", 1)[-1]
             if token.startswith("["):
@@ -289,12 +292,18 @@ def command_hosts(text: str) -> Iterable[str]:
                 yield host
 
 
+def command_spans(text: str) -> List[Tuple[int, int]]:
+    """Where the arguments of network commands are: any host found there is contacted."""
+    return [m.span(1) for m in NETWORK_COMMAND_RE.finditer(text)]
+
+
 def host_findings(text: str) -> Tuple[Set[str], Set[str]]:
     """(errors, warnings) for every host a payload could make the target contact."""
     errors: Set[str] = set()
     warnings: Set[str] = set()
     for variant in variants(text):
         skip = xmlns_spans(variant)
+        commands = command_spans(variant)
 
         def in_xmlns(start: int, end: int) -> bool:
             return any(s <= start and end <= e for s, e in skip)
@@ -326,7 +335,8 @@ def host_findings(text: str) -> Tuple[Set[str], Set[str]]:
                 before = variant[max(0, match.start() - 3):match.start()]
                 if before.endswith("/") and not before.endswith("//"):
                     continue  # a path segment such as /p.dtd, not a host
-                if NETWORK_CONTEXT_RE.search(before) or before.endswith((":/", ":\\")):
+                in_command = any(s <= match.start() and match.end() <= e for s, e in commands)
+                if in_command or NETWORK_CONTEXT_RE.search(before) or before.endswith((":/", ":\\")):
                     errors.add(problem)
                 else:
                     warnings.add(f"mentions '{host}', which looks like a host or address; if the target could "

