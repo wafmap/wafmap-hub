@@ -16,4 +16,4 @@ A copy someone has already downloaded stays on their machine: wafmap doesn't upd
 
 ## What the Hub checks
 
-Every pull request is checked automatically (format, paths, licence, payloads that contact real hosts or destroy data) and reviewed by the maintainer before it is merged. Checks run without secrets or write access. Review lowers the risk of a bad plugin; it can't rule it out. Read a plugin before you run it, and run plugins only against sites you are authorised to test.
+Every pull request is checked automatically (format, paths, licence, payloads that contact real hosts or destroy data) and reviewed by the maintainer before it is merged. Checks run without secrets or write access, and always with the checker from `main`, so a pull request can't change the rules it is checked against. Review lowers the risk of a bad plugin; it can't rule it out. Read a plugin before you run it, and run plugins only against sites you are authorised to test.

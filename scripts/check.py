@@ -26,6 +26,9 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+# Automation that may open pull requests, and the only files each may change. The login comes
+# from GitHub's event, which a contributor can't set.
+BOTS = {"dependabot[bot]": {"requirements.txt", ".github/workflows/check.yml", ".github/workflows/deploy.yml"}}
 PLUGINS = "plugins"
 OFFICIAL = "wafmap"  # plugins/wafmap/ holds the maintainer's own plugins
 LICENSE = "Apache-2.0"
@@ -39,34 +42,62 @@ ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,63}")
 RESERVED_SUFFIXES = (".invalid", ".test", ".example", ".localhost", ".local", ".internal",
                      ".example.com", ".example.net", ".example.org")
 RESERVED_NAMES = {"localhost", "example.com", "example.net", "example.org"}
-XMLNS_RE = re.compile(r"""\bxmlns(?::[\w.-]+)?\s*=\s*["']$""")
-URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}):[/\\]+(?:[^\s/@?#\\]*@)?(\[[^\]\s]*\]|[^\s/:?#'\"<>\\@]+)")
+# scheme://[userinfo@]host. Userinfo may itself hold @ (clients use the last one), never / ? # \.
+URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}):[/\\]+(?:[^\s/?#\\]*@)?(\[[^\]\s]*\]|[^\s/:?#'\"<>\\@]+)")
+# Network schemes some clients accept without slashes: http:evil.com, ldap:8.8.8.8.
+NOSLASH_URL_RE = re.compile(
+    r"(?i)\b(?:https?|ftps?|wss?|ldaps?|rmi|dns|iiop|gopher|dict|sftp|tftp|smb|nfs|telnet|ssh|jar):"
+    r"(?![/\\])(?:[^\s/?#\\]*@)?(\[[^\]\s]*\]|[^\s/:?#'\"<>\\@]+)")
 # What a stricter parser sees as the host when userinfo is ignored: everything up to the first
 # delimiter. Both readings are checked, so a URL can't name one host to us and another to a client.
 FIRST_LABEL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}:[/\\]+(\[[^\]\s]*\]|[^\s/:?#'\"<>\\@]+)")
 PLACEHOLDER_RE = re.compile(r"\{[a-z_]+\}|\$\{[^{}\s]*\}")  # {payload}, ${...}: filled in later, not a host
 # A host name written anywhere, with or without a URL: ; nslookup evil.com, //evil.com, \\\\evil.com.
-BARE_HOST_RE = re.compile(r"(?<![\w.-])((?:[\w-]+\.)+[^\W\d_]{2,24})(?![\w-])")
+BARE_HOST_RE = re.compile(r"(?<![\w.-])((?:[\w-]+\.)+(?:[^\W\d_]{2,24}|xn--[a-z0-9-]{2,59}))(?![\w-])", re.IGNORECASE)
+BARE_IPV4_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])")
+# The commands below contact whatever host they are given; every argument after one is a host
+# candidate, up to the end of that command.
+NETWORK_COMMAND_RE = re.compile(
+    r"(?i)\b(?:curl|wget|nslookup|ping6?|dig|host|nc|ncat|socat|telnet|ftp|tftp|ssh|scp|lynx|fetch|iwr|"
+    r"invoke-webrequest|invoke-restmethod|certutil|bitsadmin)\b([^;|&`()\n]*)")
 # A bare host is certainly contacted after // \\ or @, or as the argument of a network command.
-NETWORK_CONTEXT_RE = re.compile(
-    r"(?i)(?://|\\\\|@)['\"]?$|\b(curl|wget|nslookup|ping|dig|host|nc|ncat|socat|telnet|ftp|tftp|ssh|scp|"
-    r"lynx|fetch|iwr|invoke-webrequest|certutil|bitsadmin)\b[^;|&`()\n]*$")
+NETWORK_CONTEXT_RE = re.compile(r"(?://|\\\\|@)['\"]?$")
+XMLNS_VALUE_RE = re.compile(r"""\bxmlns(?::[\w.-]+)?\s*=\s*(["'])([^"'\s<>]*)\1""")
 NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{1,63}")
 FULLWIDTH_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
 HOST_RE = re.compile(r"[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*")
 
+# Checked after SQL comments (/**/) and +, tabs and line breaks are turned into spaces. The list
+# can't be complete: the reviewer is the backstop.
 DESTRUCTIVE = [
-    (re.compile(r"(?i)\bdrop\s+(table|database|schema|user)\b"), "drops a table or database"),
-    (re.compile(r"(?i)\btruncate\s+table\b"), "empties a table"),
+    (re.compile(r"(?i)\bdrop\s+(table|database|schema|user|view|index|procedure|function)\b"), "drops a database object"),
+    (re.compile(r"(?i)\bdropdb\b"), "drops a database"),
+    (re.compile(r"(?i)\btruncate\s+(table\b|[\w`\"\[.]+\s*(;|$|--|#))"), "empties a table"),
+    (re.compile(r"(?i)\bdelete\s+(from\s+)?[\w`\"\[.]+\s*(where\b|;|$|--|#)"), "deletes rows"),
     (re.compile(r"(?i)\bdelete\s+from\b"), "deletes rows"),
-    (re.compile(r"(?i)\b(update\s+\w+\s+set|insert\s+into|alter\s+table)\b"), "changes data"),
-    (re.compile(r"(?i)\brm\s+-[a-z]*[rf]"), "deletes files"),
-    (re.compile(r"(?i)\b(del|rd|rmdir)\s+/[sq]\b"), "deletes files"),
+    (re.compile(r"(?i)\b(update\s+[\w`\"\[.]+\s+set|insert\s+into|alter\s+table|merge\s+into|replace\s+into)\b"), "changes data"),
+    (re.compile(r"(?i)\brm\s+(-[a-z]*[rf]|--(recursive|force|dir)\b)"), "deletes files"),
+    (re.compile(r"(?i)\bfind\b[^;|&\n]*\s-(delete|exec\s+rm)\b"), "deletes files"),
+    (re.compile(r"(?i)\b(remove-item|rm|del|ri)\b[^;|&\n]*\s-(recurse|force)\b"), "deletes files"),
+    (re.compile(r"(?i)\b(del|erase|rd|rmdir)\s+(/[a-z]\s+)*/[sqf]\b"), "deletes files"),
+    (re.compile(r"(?i)\b(shred|wipefs|unlink)\b"), "deletes or wipes files"),
+    (re.compile(r"(?i)>\s*/dev/(sd|nvme|hd|xvd)"), "overwrites a disk"),
     (re.compile(r"(?i)\b(shutdown|reboot|halt|poweroff|mkfs|format\s+[a-z]:)\b"), "shuts down or wipes a system"),
     (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}"), "is a fork bomb"),
     (re.compile(r"(?i)\bdd\s+if="), "overwrites a disk"),
 ]
+SQL_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 SLOW = re.compile(r"(?i)\b(sleep\s*\(|pg_sleep|waitfor\s+delay|benchmark\s*\()")
+
+
+def escape_data(text: str) -> str:
+    """Escape an annotation's message, so it can't start a new workflow command."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def escape_property(text: str) -> str:
+    """Escape an annotation property such as file=, which also ends at : and ,."""
+    return escape_data(text).replace(":", "%3A").replace(",", "%2C")
 
 
 class Report:
@@ -78,10 +109,9 @@ class Report:
     def _say(self, level: str, path: str, message: str) -> None:
         if self.actions:
             # Annotations show the message on the file in the pull request.
-            safe = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-            print(f"::{level} file={path}::{safe}")
+            print(f"::{level} file={escape_property(path)}::{escape_data(message)}")
         else:
-            print(f"{level:7}  {path}: {message}")
+            print(f"{level:7}  {path!r}: {message}" if any(c in path for c in "\r\n\x1b") else f"{level:7}  {path}: {message}")
 
     def error(self, path: str, message: str) -> None:
         self.errors += 1
@@ -110,15 +140,49 @@ def linked(root: Path, rel: Path) -> bool:
     return False
 
 
-def load(root: Path, rel: Path) -> Optional[dict]:
-    """The parsed plugin, or None when it can't be read (wafmap's validator reports why)."""
+PLAIN_TYPES = (str, int, float, bool, type(None))
+
+
+def load(root: Path, rel: Path) -> Tuple[Optional[dict], Optional[str]]:
+    """(the parsed plugin, None), or (None, why it can't be checked). None, None when wafmap's
+    validator reports the problem itself (not YAML, not a mapping)."""
     try:
         if (root / rel).stat().st_size > MAX_BYTES:
-            return None
-        data = yaml.safe_load((root / rel).read_text(encoding="utf-8"))
+            return None, None
+        text = (root / rel).read_text(encoding="utf-8")
+        for token in yaml.scan(text, Loader=yaml.SafeLoader):
+            if isinstance(token, (yaml.AnchorToken, yaml.AliasToken)):
+                return None, "uses YAML anchors or aliases (& and *); write each value out in full"
+            if isinstance(token, yaml.TagToken):
+                return None, "uses a YAML tag such as !!binary or !!set; use plain strings, numbers and lists"
+        data = yaml.safe_load(text)
     except Exception:  # noqa: BLE001 - anything unreadable is reported by `wafmap plugins validate`
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    odd = odd_value(data)
+    if odd:
+        return None, f"holds a {odd} value; use plain strings, numbers and lists"
+    return data, None
+
+
+def odd_value(value, depth: int = 0) -> Optional[str]:
+    """The type name of the first value that isn't a plain YAML type (a date, for example)."""
+    if depth > 40:
+        return "deeply nested"
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found = odd_value(key, depth + 1) or odd_value(item, depth + 1)
+            if found:
+                return found
         return None
-    return data if isinstance(data, dict) else None
+    if isinstance(value, list):
+        for item in value:
+            found = odd_value(item, depth + 1)
+            if found:
+                return found
+        return None
+    return None if isinstance(value, PLAIN_TYPES) else type(value).__name__
 
 
 def bundled_names() -> Dict[str, str]:
@@ -177,14 +241,17 @@ def payload_texts(plugin: dict) -> Iterable[Tuple[str, str]]:
 
 
 def _strings(value) -> Iterable[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
+    """Every key and value, as text: wafmap sends multipart field and cookie names, and str() of
+    numbers, so all of it is checked."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings(key)
             yield from _strings(item)
     elif isinstance(value, list):
         for item in value:
             yield from _strings(item)
+    elif value is not None:
+        yield str(value)
 
 
 def variants(text: str) -> Set[str]:
@@ -195,8 +262,31 @@ def variants(text: str) -> Set[str]:
 
 
 def xmlns_spans(text: str) -> List[Tuple[int, int]]:
-    """Where XML namespace values are: names, never fetched."""
-    return [m.span(1) for m in re.finditer(r"""\bxmlns(?::[\w.-]+)?\s*=\s*["']([^"']*)["']""", text)]
+    """Where XML namespace values are, in matching quotes with no spaces: names, never fetched."""
+    return [m.span(2) for m in XMLNS_VALUE_RE.finditer(text)]
+
+
+def command_hosts(text: str) -> Iterable[str]:
+    """The arguments of network commands (curl, nslookup, ...), as hosts."""
+    for match in NETWORK_COMMAND_RE.finditer(text):
+        for token in match.group(1).split():
+            token = token.strip("'\"")
+            if not token or token[0] in "-+/.~$<>{%@":
+                continue  # an option, a path or a variable: the URL and host scans cover those
+            token = re.sub(r"^[a-z][a-z0-9+.-]{1,15}:[/\\]*", "", token, flags=re.IGNORECASE)
+            token = token.rsplit("@", 1)[-1]
+            if token.startswith("["):
+                yield token.split("]", 1)[0] + "]"
+                continue
+            try:
+                ipaddress.IPv6Address(token.split("/", 1)[0])
+                yield token.split("/", 1)[0]
+                continue
+            except ValueError:
+                pass
+            host = re.split(r"[/:?#\\]", token, maxsplit=1)[0]
+            if re.fullmatch(r"[\w.-]+", host):
+                yield host
 
 
 def host_findings(text: str) -> Tuple[Set[str], Set[str]]:
@@ -206,32 +296,41 @@ def host_findings(text: str) -> Tuple[Set[str], Set[str]]:
     for variant in variants(text):
         skip = xmlns_spans(variant)
 
-        def in_xmlns(pos: int) -> bool:
-            return any(start <= pos < end for start, end in skip)
+        def in_xmlns(start: int, end: int) -> bool:
+            return any(s <= start and end <= e for s, e in skip)
 
-        for match in URL_RE.finditer(variant):
-            if in_xmlns(match.start()) or XMLNS_RE.search(variant, 0, match.start()):
-                continue
-            hosts = {match.group(2)}
-            first = FIRST_LABEL_RE.match(variant, match.start())
-            if first:
-                hosts.add(first.group(1))
-            for host in hosts:
+        for regex in (URL_RE, NOSLASH_URL_RE):
+            for match in regex.finditer(variant):
+                if regex is URL_RE and in_xmlns(match.start(), match.end()):
+                    continue  # an XML namespace is a name, never fetched
+                hosts = {match.group(match.lastindex)}
+                first = FIRST_LABEL_RE.match(variant, match.start())
+                if first:
+                    hosts.add(first.group(1))
+                for host in hosts:
+                    problem = host_problem(host)
+                    if problem:
+                        errors.add(problem)
+        for host in command_hosts(variant):
+            problem = host_problem(host)
+            if problem:
+                errors.add(problem)
+        for regex in (BARE_HOST_RE, BARE_IPV4_RE):
+            for match in regex.finditer(variant):
+                host = match.group(1)
+                if in_xmlns(match.start(), match.end()):
+                    continue
                 problem = host_problem(host)
-                if problem:
+                if problem is None:
+                    continue
+                before = variant[max(0, match.start() - 3):match.start()]
+                if before.endswith("/") and not before.endswith("//"):
+                    continue  # a path segment such as /p.dtd, not a host
+                if NETWORK_CONTEXT_RE.search(before) or before.endswith((":/", ":\\")):
                     errors.add(problem)
-        for match in BARE_HOST_RE.finditer(variant):
-            host = match.group(1)
-            if in_xmlns(match.start()) or host_problem(host) is None:
-                continue
-            before = variant[max(0, match.start() - 80):match.start()]
-            if before.endswith("/") and not before.endswith("//"):
-                continue  # a path segment such as /p.dtd, not a host
-            if NETWORK_CONTEXT_RE.search(before) or variant[max(0, match.start() - 3):match.start()].endswith((":/", ":\\")):
-                errors.add(host_problem(host))
-            else:
-                warnings.add(f"mentions '{host}', which looks like a host name; if the target could contact it, "
-                             "use wafmap.invalid instead")
+                else:
+                    warnings.add(f"mentions '{host}', which looks like a host or address; if the target could "
+                                 "contact it, use wafmap.invalid instead")
     return errors, warnings
 
 
@@ -251,6 +350,11 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
     for key in ("schema_version", "min_wafmap_version"):
         if key not in plugin:
             report.error(path, f"{key} is required in the Hub")
+    references = plugin.get("references")
+    if isinstance(references, list):
+        for ref in references:
+            if not isinstance(ref, str) or not re.fullmatch(r"https://[^\s/]+\S*", ref):
+                report.error(path, f"reference {ref!r} must be a public https:// address")
     description = plugin.get("description")
     if not isinstance(description, str) or not description.strip():
         report.error(path, "description is required in the Hub: one or two sentences on what the plugin tests")
@@ -261,13 +365,14 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
     if len(payloads) > MAX_PAYLOADS:
         report.error(path, f"has {len(payloads)} payloads; the Hub allows at most {MAX_PAYLOADS} per plugin")
     for pid, text in payload_texts(plugin):
+        flat = re.sub(r"[+\t\r\n]", " ", SQL_COMMENT_RE.sub(" ", urllib.parse.unquote(text)))
         for pattern, what in DESTRUCTIVE:
-            if pattern.search(text):
+            if pattern.search(text) or pattern.search(flat):
                 report.error(path, f"payload '{pid}' {what}; Hub payloads must not harm the target")
         errors, warnings = host_findings(text)
         for message in sorted(errors):
             report.error(path, f"payload '{pid}' {message}")
-        for message in sorted(warnings - errors):
+        for message in ([] if errors else sorted(warnings)):
             report.warning(path, f"payload '{pid}' {message}")
         if SLOW.search(text):
             report.warning(path, f"payload '{pid}' makes the target wait; keep the delay short and say why")
@@ -296,9 +401,11 @@ def check_all(root: Path, report: Report, names_in_wafmap: Dict[str, str]) -> No
         if (root / rel).stat().st_size > MAX_BYTES:
             report.error(path, f"is larger than {MAX_BYTES // 1024} KB")
             continue
-        plugin = load(root, rel)
+        plugin, problem = load(root, rel)
+        if problem:
+            report.error(path, problem)
         if plugin is None:
-            continue  # `wafmap plugins validate` reports why
+            continue  # unreadable files are reported by `wafmap plugins validate`
         check_plugin(rel, plugin, report)
         name = plugin.get("name")
         if isinstance(name, str) and name.strip():
@@ -354,27 +461,51 @@ def maintainers(root: Path, base: str) -> List[str]:
 def check_changes(root: Path, base: str, head: str, author: str, report: Report) -> None:
     """A contributor may only change files in plugins/<their handle>/; maintainers may change anything."""
     login = author.lower()
-    if login in maintainers(root, base):
-        return
-    changed = [line.split("\t") for line in git(root, "diff", "--name-status", "--no-renames", f"{base}...{head}").splitlines()]
-    for status, *paths in changed:
-        for path in paths:
-            parts = Path(path).parts
-            if len(parts) >= 2 and parts[0] == PLUGINS and parts[1] == login:
-                continue
-            where = f"plugins/{login}/" if login != OFFICIAL else "your own folder"
-            report.error(path, f"a pull request from {author} may only change files in {where}")
+    trusted = login in maintainers(root, base)
+    # -z: one NUL after the mode/status field and one after the path, so any file name is safe.
+    fields = git(root, "diff", "--raw", "--no-renames", "-z", f"{base}...{head}").split("\x00")
+    for meta, path in zip(fields[0::2], fields[1::2]):
+        if not meta.startswith(":"):
+            continue
+        new_mode = meta[1:].split()[1]
+        if new_mode in ("120000", "160000"):
+            report.error(path, "symbolic links and submodules aren't allowed in a pull request")
+        parts = Path(path).parts
+        if trusted or (login in BOTS and path in BOTS[login]) or \
+                (len(parts) >= 2 and parts[0] == PLUGINS and parts[1] == login):
+            continue
+        where = f"plugins/{login}/" if login != OFFICIAL else "your own folder"
+        report.error(path, f"a pull request from {author} may only change files in {where}")
 
 
-def check_signoffs(root: Path, base: str, head: str, report: Report) -> None:
+def check_signoffs(root: Path, base: str, head: str, report: Report, author: str = "") -> None:
     """Every commit carries a Signed-off-by line with its author's email (the DCO)."""
-    log = git(root, "log", "--format=%H%x1f%ae%x1f%B%x1e", f"{base}..{head}")
-    for entry in filter(None, (e.strip() for e in log.split("\x1e"))):
-        sha, email, body = entry.split("\x1f", 2)
+    if author.lower() in BOTS:
+        return  # Dependabot's own commits: dependency bumps, not contributions
+    for line in git(root, "rev-list", "--parents", f"{base}..{head}").splitlines():
+        sha, *parents = line.split()
+        if len(parents) > 1 and clean_update_merge(root, base, sha, parents):
+            continue
+        email = git(root, "show", "-s", "--format=%ae", sha).strip()
+        body = git(root, "show", "-s", "--format=%B", sha)
         signers = re.findall(r"(?im)^Signed-off-by:\s*.+<([^>]+)>\s*$", body)
         if not any(s.lower() == email.lower() for s in signers):
             report.error(".", f"commit {sha[:7]} has no 'Signed-off-by' line for its author <{email}>; "
                               "add one with git commit -s (see CONTRIBUTING.md)")
+
+
+def clean_update_merge(root: Path, base: str, sha: str, parents: List[str]) -> bool:
+    """True for a merge like GitHub's "Update branch": it only brings in commits already on the
+    base branch, and its content is exactly what git merges automatically. Such a merge needs no
+    sign-off. Any other merge, which could carry new content, does."""
+    for parent in parents[1:]:
+        if subprocess.run(["git", "merge-base", "--is-ancestor", parent, base], cwd=root).returncode != 0:
+            return False
+    try:
+        merged = git(root, "merge-tree", "--write-tree", *parents).split("\n", 1)[0].strip()
+    except subprocess.CalledProcessError:
+        return False  # a conflict: the merge commit's content was written by hand
+    return merged == git(root, "show", "-s", "--format=%T", sha).strip()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -390,7 +521,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     run_validator(root, report)
     check_all(root, report, bundled_names())
     if args.base and args.head:
-        check_signoffs(root, args.base, args.head, report)
+        check_signoffs(root, args.base, args.head, report, args.pr_author or "")
         if args.pr_author:
             check_changes(root, args.base, args.head, args.pr_author, report)
 

@@ -1,14 +1,21 @@
-# Checks every pull request and push to main. Read-only, no secrets: pull_request runs
-# with a read-only token, and GitHub asks the maintainer to approve a first-time
-# contributor's run. Never switch this to pull_request_target.
+# Checks every pull request and push to main.
 #
-# The checker always comes from the base branch, never from the pull request, so a pull
-# request can't change the rules it is checked against. The pull request's files are only
-# read as data (YAML, through yaml.safe_load and wafmap plugins validate).
+# Pull requests use pull_request_target, so this file and the checker always come from main:
+# a pull request that edits this workflow or scripts/ can't change the rules it is checked
+# against. (With pull_request, GitHub would run the workflow file from the pull request.)
+#
+# Rules for keeping that safe, because pull_request_target runs with the base repository's token:
+#   - The pull request's files are only read as data: YAML through yaml.safe_load and
+#     `python -I -m wafmap.cli plugins validate`. Nothing in pr/ is ever executed, installed,
+#     sourced or used as a working directory for a tool that loads code from it.
+#   - The token is read-only (permissions below), and this repository holds no secrets.
+#     The deploy token lives in the "cloudflare" environment, which this job never uses.
+#     Never add repository-level secrets, and never add caches to this workflow.
+#   - PR values reach the shell only through env: and quoted variables, never ${{ }} in run:.
 name: Check plugins
 
 on:
-  pull_request:
+  pull_request_target:
   push:
     branches: [main]
 
@@ -16,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -24,42 +31,49 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Check out the pull request (data only)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          path: pr
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Check out the trusted checker from the base branch
+      - name: Check out the trusted checker from main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha || github.sha }}
           path: trusted
           persist-credentials: false
 
+      - name: Check out the pull request's files (data only, never executed)
+        if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
 
-      - name: Install wafmap and the checker's tools
+      - name: Install wafmap and the checker's tools (from main's requirements)
         run: pip install --disable-pip-version-check -r trusted/requirements.txt
 
       - name: Test the checker
         working-directory: trusted
-        run: python -m pytest -q
+        run: python -I -m pytest -q -p no:cacheprovider
 
       - name: Check the plugins
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          if [ -n "$BASE" ]; then
+          if [ "$EVENT" = "pull_request_target" ]; then
             python -I trusted/scripts/check.py --root pr --base "$BASE" --head "$HEAD" --pr-author "$AUTHOR"
           else
-            python -I trusted/scripts/check.py --root pr
+            python -I trusted/scripts/check.py --root trusted
           fi
 
       - name: Build the catalogue
-        run: python -I trusted/scripts/build.py --root pr --out site
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "pull_request_target" ]; then root=pr; else root=trusted; fi
+          python -I trusted/scripts/build.py --root "$root" --out site

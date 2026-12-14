@@ -41,10 +41,11 @@ Checked automatically on every pull request:
 - The path is `plugins/<author>/<id>.yaml`, and `author` and `id` match it.
 - `license` is `Apache-2.0`, and `schema_version`, `min_wafmap_version` and `description` are set.
 - `name` isn't used by another Hub plugin or by a plugin bundled with wafmap.
-- The file is at most 64 KB, with at most 50 payloads.
-- No payload makes the target contact a real host. Use `wafmap.invalid` (or another reserved name such as `example.com`) for any host name in a payload.
-- No payload is destructive: nothing that deletes data or files, or shuts anything down.
-- Pull requests only change files in your own folder, `plugins/<your-github-handle>/`.
+- The file is at most 64 KB, with at most 50 payloads, written as plain YAML: no anchors or aliases (`&`, `*`) and no tags such as `!!binary`.
+- Every entry in `references` is a public `https://` address.
+- No payload makes the target contact a real host or a public IP address, whether in a URL, after `//` or `@`, or as the argument of a command such as `curl` or `nslookup`. Use `wafmap.invalid` (or another reserved name such as `example.com`) for any host name in a payload. This covers everything a payload sends, including header, cookie and form field names.
+- No payload is destructive: nothing that deletes data or files, or shuts anything down. The automatic check catches common forms only; the reviewer checks the rest.
+- Pull requests only change files in your own folder, `plugins/<your-github-handle>/`, with no symbolic links or submodules.
 
 Checked by the reviewer:
 
@@ -64,7 +65,7 @@ wafmap signatures https://your-lab.example --plugins plugins/your-github-handle 
 
 ## 3. Sign off your commits
 
-Every commit needs a `Signed-off-by` line, which certifies the [Developer Certificate of Origin](https://developercertificate.org/): that you wrote the change or otherwise have the right to submit it under the project's licence. `git commit -s` adds it:
+Every commit you write needs a `Signed-off-by` line (merge commits, such as the one GitHub's **Update branch** button makes, don't), which certifies the [Developer Certificate of Origin](https://developercertificate.org/): that you wrote the change or otherwise have the right to submit it under the project's licence. `git commit -s` adds it:
 
 ```
 Signed-off-by: Your Name <you@example.com>
