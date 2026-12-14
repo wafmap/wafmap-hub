@@ -1,5 +1,5 @@
 # Pinned so every check and build uses the same wafmap. Dependabot proposes updates.
-wafmap==1.1.1
+wafmap==1.2.0
 pytest==9.2.0
 # scripts/sign.py (run by the maintainer locally) and its tests.
 cryptography==51.0.1

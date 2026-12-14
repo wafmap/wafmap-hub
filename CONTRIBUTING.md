@@ -1,8 +1,11 @@
 # Contributing a plugin
 
-Thanks for adding to the Hub. A plugin here is a YAML file: a category of test strings that `wafmap signatures` sends, and the details that describe them. The [plugin format](https://github.com/wafmap/wafmap#attack-plugin) is documented in the wafmap README.
+Thanks for adding to the Hub. A plugin here is a YAML file of one of two kinds, both documented in the wafmap README:
 
-The Hub accepts **attack plugins** only. To report a CDN, WAF or bot-protection vendor wafmap misses, use [wafmap's missing vendor form](https://github.com/wafmap/wafmap/issues/new?template=missing-vendor.yml).
+- **An attack plugin:** a category of test strings that `wafmap signatures` sends ([format](https://github.com/wafmap/wafmap#attack-plugin)).
+- **A vendor plugin:** the signals `wafmap discover` uses to recognise a CDN, WAF, bot-protection or other infrastructure vendor: response headers, cookies, DNS names, IP ranges and block pages ([format](https://github.com/wafmap/wafmap#detection-plugin)). See [vendor plugins](#vendor-plugins) below.
+
+Every plugin wafmap ships comes from this Hub: the maintainer's own are in `plugins/wafmap/`.
 
 ## 1. Write the plugin
 
@@ -62,6 +65,46 @@ pipx install wafmap
 wafmap plugins validate --strict plugins/your-github-handle/
 wafmap signatures https://your-lab.example --plugins plugins/your-github-handle --only EXAMPLE_CATEGORY
 ```
+
+## Vendor plugins
+
+A vendor plugin uses the same metadata as above, then the vendor's signals instead of payloads:
+
+```yaml
+schema_version: "1"
+id: example-cdn
+version: "1.0.0"
+author: your-github-handle
+license: Apache-2.0
+references:                           # required: where each signal is documented
+  - "https://docs.example-cdn.com/response-headers"
+min_wafmap_version: "1.2.0"
+
+name: "Example CDN"                   # shown in results; unique among vendors
+description: Detects Example CDN, a CDN / edge network, from its response headers.
+type: "cdn"                           # cdn, waf, bot or other
+patterns:
+  - header: "x-example-cache"
+  - header: "server"
+    contains: "examplecdn"
+cookies: ["__excdn"]
+cname: ["edge.example-cdn.net"]
+```
+
+Checked automatically, on top of the rules above that apply to every plugin:
+
+- `type` is one of `cdn`, `waf`, `bot` or `other`, and `references` lists at least one public source.
+- Regular expressions are at most 200 characters, with no backreferences and nothing that repeats inside a repetition: they run against every site's headers, so they must stay fast. wafmap refuses such a plugin on load, too.
+- `ip_ranges`, if given, are public networks no broader than a /8 (IPv4) or /16 (IPv6), at most 2,000 of them.
+- `cname` entries are DNS names; header, cookie and block-page text is at most 200 characters.
+
+Checked by the reviewer:
+
+- **Every signal is documented.** Vendor documentation or a well-established public fingerprint, linked in `references`. Leave a signal out rather than guess: a wrong one names a vendor that isn't there.
+- **Generic signals are marked `weight: weak`**, such as a header many products send. A vendor is confirmed by one strong signal or two different weak ones.
+- **Block pages give a `status`** whenever their text can also appear on ordinary pages.
+
+Vendor plugins send nothing to the site, so the payload rules don't apply to them.
 
 ## 3. Sign off your commits
 

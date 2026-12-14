@@ -1,0 +1,23 @@
+schema_version: "1"
+id: kasada
+version: "1.0.0"
+author: wafmap
+license: Apache-2.0
+min_wafmap_version: "1.2.0"
+description: "Detects Kasada, a bot-protection service, from its response headers, cookies and block page."
+references:
+  - "https://github.com/enthec/webappanalyzer/blob/main/src/technologies/k.json"
+name: "Kasada"
+type: "bot"
+# Kasada doesn't publish its documentation, so these come from fingerprint sources:
+patterns:
+  # Internet Archive's Heritrix crawler detects Kasada blocks by this header (BotBlockDetector.java).
+  - header: "x-kpsdk-ct"
+cookies:
+  # Wappalyzer definitions (github.com/enthec/webappanalyzer, src/technologies/k.json).
+  - "KP_UIDz"
+block_page:
+  # Heritrix: a 429 carrying x-kpsdk-ct. Kasada's block responses have no body.
+  status: [429]
+  headers:
+    - header: "x-kpsdk-ct"

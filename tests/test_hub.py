@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import build  # noqa: E402
 import check  # noqa: E402
 import sign  # noqa: E402
+import update_ip_ranges  # noqa: E402
 
 GOOD = """schema_version: "1"
 id: {id}
@@ -98,12 +99,52 @@ def test_symbolic_links_are_refused(tmp_path, capsys):
     assert [entry["id"] for entry in entries] == ["real-one"]
 
 
-def test_detection_plugins_are_refused(tmp_path, capsys):
-    text = 'schema_version: "1"\nid: some-cdn\nversion: "1.0.0"\nauthor: alice\nlicense: Apache-2.0\n' \
-           'min_wafmap_version: "1.1.0"\ndescription: A CDN.\nname: Some_CDN\ntype: cdn\npatterns:\n  - header: x-some\n'
+VENDOR = ('schema_version: "1"\nid: some-cdn\nversion: "1.0.0"\nauthor: alice\nlicense: Apache-2.0\n'
+          'min_wafmap_version: "1.2.0"\ndescription: Detects Some CDN.\nname: "Some CDN (Edge)"\n')
+
+
+def test_vendor_plugins_are_accepted(tmp_path):
+    text = VENDOR + 'references: ["https://docs.some-cdn.example/headers"]\ntype: cdn\n' \
+                    'patterns:\n  - header: x-some\ncname: ["edge.some-cdn.net"]\nip_ranges: ["104.16.0.0/13"]\n'
     root = repo(tmp_path, {"plugins/alice/some-cdn.yaml": text})
-    assert run_check(root).errors == 1
-    assert "attack plugins only" in capsys.readouterr().out
+    assert run_check(root).errors == 0
+
+
+@pytest.mark.parametrize("extra, message", [
+    ("references: [\"https://x.example/a\"]\ntype: proxy\npatterns:\n  - header: x-a\n", "type is required"),
+    ("type: cdn\npatterns:\n  - header: x-a\n", "references are required"),
+    ("references: [\"https://x.example/a\"]\ntype: cdn\ncname: [\"not a host\"]\n", "must be a DNS name"),
+    ("references: [\"https://x.example/a\"]\ntype: cdn\ncookies: [\"" + "x" * 201 + "\"]\n", "longer than 200"),
+])
+def test_vendor_plugin_rules(tmp_path, capsys, extra, message):
+    root = repo(tmp_path, {"plugins/alice/some-cdn.yaml": VENDOR + extra})
+    assert run_check(root).errors >= 1
+    assert message in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("extra, message", [
+    ("patterns:\n  - header: server\n    regex: \"(a+)+$\"\n", "repeats inside a repetition"),
+    ("patterns:\n  - header: server\n    regex: \"(x)\\\\1\"\n", "backreference"),
+    ("ip_ranges: [\"10.0.0.0/8\"]\n", "isn't a public network"),
+    ("ip_ranges: [\"8.0.0.0/6\"]\n", "broader than /8"),
+])
+def test_unsafe_vendor_signals_fail_wafmaps_validator(tmp_path, extra, message):
+    root = repo(tmp_path, {"plugins/alice/some-cdn.yaml": VENDOR + 'references: ["https://x.example/a"]\ntype: cdn\n' + extra})
+    report = check.Report()
+    report.actions = False
+    check.run_validator(root, report)
+    assert report.errors >= 1
+    from wafmap import plugin_schema, plugins
+
+    data, _ = plugins._read_plugin(str(root / "plugins/alice/some-cdn.yaml"))
+    assert message in (plugin_schema.detection_load_problem(data) or "")
+
+
+def test_a_vendor_may_share_a_name_with_an_attack_category(tmp_path):
+    text = VENDOR.replace('"Some CDN (Edge)"', "Sample") + 'references: ["https://x.example/a"]\ntype: cdn\n' \
+        'patterns:\n  - header: x-a\n'
+    root = repo(tmp_path, {"plugins/alice/some-cdn.yaml": text, "plugins/alice/sample-plugin.yaml": plugin(name="SAMPLE")})
+    assert run_check(root).errors == 0
 
 
 def test_names_are_unique_across_the_hub_and_wafmap(tmp_path, capsys):
@@ -112,7 +153,7 @@ def test_names_are_unique_across_the_hub_and_wafmap(tmp_path, capsys):
         "plugins/bob/second-one.yaml": plugin(id="second-one", author="bob", name="dup"),
         "plugins/bob/third-one.yaml": plugin(id="third-one", author="bob", name="SQL_Injection"),
     })
-    assert run_check(root, {"SQL_INJECTION": "SQL_Injection"}).errors == 2
+    assert run_check(root, {"attack:SQL_INJECTION": "SQL_Injection"}).errors == 2
     out = capsys.readouterr().out
     assert "already used by plugins/alice/first-one.yaml" in out and "bundled with wafmap" in out
 
@@ -513,5 +554,30 @@ def test_official_plugins_may_reuse_a_bundled_name(tmp_path):
     root = repo(tmp_path, {"plugins/wafmap/sql-injection.yaml": plugin(id="sql-injection", author="wafmap",
                                                                          name="SQL_Injection"),
                            "plugins/alice/sample-plugin.yaml": plugin(name="SQL_Injection")})
-    report = run_check(root, {"SQL_INJECTION": "SQL_Injection"})
+    report = run_check(root, {"attack:SQL_INJECTION": "SQL_Injection"})
     assert report.errors == 1  # alice's, not the official one
+
+
+def test_ip_range_updates_rewrite_the_block_and_raise_the_version():
+    text = VENDOR + 'type: cdn\n'
+    once = update_ip_ranges.apply(text, "https://ips.example/v4", ["104.16.0.0/13"], "2026-12-14")
+    assert 'version: "1.0.1"' in once and once.endswith('ip_ranges:\n  - "104.16.0.0/13"\n')
+    assert update_ip_ranges.apply(once, "https://ips.example/v4", ["104.16.0.0/13"], "2026-12-15") == once
+    twice = update_ip_ranges.apply(once, "https://ips.example/v4", ["104.16.0.0/13", "172.64.0.0/13"], "2026-12-15")
+    assert 'version: "1.0.2"' in twice and twice.count("ip_ranges:\n") == 1 and "172.64.0.0/13" in twice
+    assert __import__("yaml").safe_load(twice)["ip_ranges"] == ["104.16.0.0/13", "172.64.0.0/13"]
+
+
+def test_vendor_plugins_get_their_own_pages(tmp_path):
+    vendor = VENDOR + 'references: ["https://docs.some-cdn.example/headers"]\ntype: cdn\n' \
+                      'patterns:\n  - header: x-some\n    contains: "<b>"\ncookies: ["__some"]\nip_ranges: ["104.16.0.0/13"]\n'
+    root = repo(tmp_path / "r", {"plugins/alice/some-cdn.yaml": vendor, "plugins/alice/sample-plugin.yaml": plugin()})
+    build.build(root, tmp_path / "site")
+    index = json.loads((tmp_path / "site" / "index.json").read_text(encoding="utf-8"))
+    kinds = {e["id"]: (e["kind"], e["vendor_type"]) for e in index["plugins"]}
+    assert kinds == {"some-cdn": ("detection", "cdn"), "sample-plugin": ("attack", "")}
+    listing = (tmp_path / "site" / "vendors.html").read_text(encoding="utf-8")
+    assert "Some CDN (Edge)" in listing and "HUB_SAMPLE" not in listing
+    assert "Some CDN" not in (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
+    page = (tmp_path / "site" / "plugins" / "alice" / "some-cdn.html").read_text(encoding="utf-8")
+    assert "&lt;b&gt;" in page and "<b>" not in page.split("<main", 1)[1] and "104.16.0.0/13" in page

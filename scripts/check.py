@@ -64,6 +64,10 @@ NETWORK_COMMAND_RE = re.compile(
 NETWORK_CONTEXT_RE = re.compile(r"(?://|\\\\|@)['\"]?$")
 XMLNS_VALUE_RE = re.compile(r"""\bxmlns(?::[\w.-]+)?\s*=\s*(["'])([^"'\s<>]*)\1""")
 NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{1,63}")
+# Vendor names are shown, never typed into a shell: letters, digits, spaces and a little punctuation.
+VENDOR_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()&/+-]{0,62}[A-Za-z0-9.)]")
+VENDOR_TYPES = ("cdn", "waf", "bot", "other")
+MAX_SIGNAL_CHARS = 200
 FULLWIDTH_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
 HOST_RE = re.compile(r"[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*")
 
@@ -185,14 +189,26 @@ def odd_value(value, depth: int = 0) -> Optional[str]:
     return None if isinstance(value, PLAIN_TYPES) else type(value).__name__
 
 
-def bundled_names() -> Dict[str, str]:
-    """Plugin names bundled with the installed wafmap, upper-cased, so the Hub never reuses one."""
-    from wafmap.plugins import load_attack_plugins, load_detection_plugins
+def kind_of(plugin: dict) -> str:
+    """'attack' (a list of payloads) or 'detection' (vendor signals)."""
+    return "attack" if "payloads" in plugin else "detection"
 
+
+def name_key(kind: str, name: str) -> str:
+    """Attack categories and vendors are separate name spaces."""
+    return f"{kind}:{name.strip().upper()}"
+
+
+def bundled_names() -> Dict[str, str]:
+    """Plugin names bundled with the installed wafmap (by kind), so the Hub never reuses one."""
+    from wafmap import plugins as loader
+
+    loader.include_downloads = False  # only what ships with wafmap, never this computer's downloads
     names = {}
-    for plugin in load_attack_plugins() + load_detection_plugins():
-        if isinstance(plugin, dict) and isinstance(plugin.get("name"), str):
-            names[plugin["name"].strip().upper()] = plugin["name"]
+    for kind, plugins in (("attack", loader.load_attack_plugins()), ("detection", loader.load_detection_plugins())):
+        for plugin in plugins:
+            if isinstance(plugin, dict) and isinstance(plugin.get("name"), str):
+                names[name_key(kind, plugin["name"])] = plugin["name"]
     return names
 
 
@@ -350,9 +366,12 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
     if plugin.get("author") != author:
         report.error(path, f"author must be '{author}', the folder it is in")
     name = plugin.get("name")
-    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+    kind = kind_of(plugin)
+    if kind == "attack" and (not isinstance(name, str) or not NAME_RE.fullmatch(name)):
         report.error(path, "name must be 2-64 letters, digits or underscores, starting with a letter "
                            "(it is what users pass to --only)")
+    if kind == "detection" and (not isinstance(name, str) or not VENDOR_NAME_RE.fullmatch(name)):
+        report.error(path, "a vendor name must be 2-64 letters, digits, spaces or . ( ) & / + -")
     if plugin.get("id") != file_id:
         report.error(path, f"id must be '{file_id}', the file name")
     if plugin.get("license") != LICENSE:
@@ -367,9 +386,10 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
                 report.error(path, f"reference {ref!r} must be a public https:// address")
     description = plugin.get("description")
     if not isinstance(description, str) or not description.strip():
-        report.error(path, "description is required in the Hub: one or two sentences on what the plugin tests")
-    if "payloads" not in plugin:
-        report.error(path, "the Hub takes attack plugins only (a list of payloads); vendor detection belongs in wafmap")
+        report.error(path, "description is required in the Hub: one or two sentences on what the plugin tests "
+                           "or which vendor it detects")
+    if kind == "detection":
+        check_vendor(path, plugin, report)
         return
     payloads = plugin.get("payloads") if isinstance(plugin.get("payloads"), list) else []
     if len(payloads) > MAX_PAYLOADS:
@@ -386,6 +406,28 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
             report.warning(path, f"payload '{pid}' {message}")
         if SLOW.search(text):
             report.warning(path, f"payload '{pid}' makes the target wait; keep the delay short and say why")
+
+
+def check_vendor(path: str, plugin: dict, report: Report) -> None:
+    """Vendor-detection plugins send nothing, so the payload rules don't apply. wafmap's own
+    validator (strict) checks the regular expressions, IP ranges and list sizes; the Hub adds a
+    required type and sources, and sane DNS names and block-page text."""
+    if str(plugin.get("type", "")).lower() not in VENDOR_TYPES:
+        report.error(path, f"type is required for a vendor plugin: one of {', '.join(VENDOR_TYPES)}")
+    if not plugin.get("references"):
+        report.error(path, "references are required for a vendor plugin: vendor documentation or a well-established "
+                           "public fingerprint for its signals")
+    for suffix in plugin.get("cname") or []:
+        text = str(suffix).strip().lower().rstrip(".")
+        if not HOST_RE.fullmatch(text) or "." not in text:
+            report.error(path, f"cname entry {suffix!r} must be a DNS name such as cdn.cloudflare.net")
+    block = plugin.get("block_page") if isinstance(plugin.get("block_page"), dict) else {}
+    texts = [p for p in (plugin.get("patterns") or []) if isinstance(p, dict)] + list(plugin.get("cookies") or []) \
+        + list(block.get("body") or [])
+    for text in _strings(texts):
+        if len(text) > MAX_SIGNAL_CHARS or any(ord(c) < 32 for c in text):
+            report.error(path, f"signal {text[:40]!r} is longer than {MAX_SIGNAL_CHARS} characters or has control "
+                               "characters")
 
 
 def check_all(root: Path, report: Report, names_in_wafmap: Dict[str, str]) -> None:
@@ -419,7 +461,7 @@ def check_all(root: Path, report: Report, names_in_wafmap: Dict[str, str]) -> No
         check_plugin(rel, plugin, report)
         name = plugin.get("name")
         if isinstance(name, str) and name.strip():
-            key = name.strip().upper()
+            key = name_key(kind_of(plugin), name)
             if key in names_in_wafmap and parts[1] != OFFICIAL:
                 # Only the maintainer's official plugins may replace a bundled one (by a higher version).
                 report.error(path, f"name '{name}' is already a plugin bundled with wafmap; pick another")

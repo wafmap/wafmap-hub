@@ -90,6 +90,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise SystemExit("sign.py runs only on the maintainer's computer, never in CI")
     passphrase = os.environ.get("WAFMAP_SIGNING_PASSPHRASE")
     if args.new_key:
+        if args.new_key.exists():
+            raise SystemExit(f"{args.new_key} already exists; refusing to overwrite a key")
         secret = (passphrase or getpass.getpass("Passphrase for the new key: ")).encode()
         if not passphrase and secret != getpass.getpass("Again: ").encode():
             raise SystemExit("the passphrases don't match")

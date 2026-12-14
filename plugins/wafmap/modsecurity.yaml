@@ -1,0 +1,19 @@
+schema_version: "1"
+id: modsecurity
+version: "1.0.0"
+author: wafmap
+license: Apache-2.0
+min_wafmap_version: "1.2.0"
+description: "Detects ModSecurity, a web application firewall, from its response headers and block page."
+references:
+  - "https://github.com/EnableSecurity/wafw00f/blob/master/wafw00f/plugins/modsecurity.py"
+name: "ModSecurity"
+type: "waf"
+patterns:
+  - header: "server"
+    contains: "mod_security"
+block_page:
+  status: [403, 406, 501]
+  body:
+    - "Mod_Security"
+    - "ModSecurity"

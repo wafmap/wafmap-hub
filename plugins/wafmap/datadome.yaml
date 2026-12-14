@@ -1,0 +1,23 @@
+schema_version: "1"
+id: datadome
+version: "1.0.0"
+author: wafmap
+license: Apache-2.0
+min_wafmap_version: "1.2.0"
+description: "Detects DataDome, a bot-protection service, from its response headers, cookies and block page."
+references:
+  - "https://docs.datadome.co/docs/cookie-session-storage"
+  - "https://docs.datadome.co/docs/javascript-tag"
+  - "https://github.com/enthec/webappanalyzer/blob/main/src/technologies/d.json"
+name: "DataDome"
+type: "bot"
+patterns:
+  - header: "x-datadome"
+  - header: "x-datadome-cid"
+cookies:
+  - "datadome"
+block_page:
+  # Seen live: 403 for the CAPTCHA page, 401 for the JavaScript challenge (e.g. wsj.com).
+  status: [401, 403]
+  body:
+    - "captcha-delivery.com"

@@ -1,16 +1,21 @@
 # wafmap Hub
 
-Community attack plugins for [wafmap](https://github.com/wafmap/wafmap), the tool that checks what your web perimeter actually enforces.
+Every plugin for [wafmap](https://github.com/wafmap/wafmap), the tool that checks what your web perimeter actually enforces: attack categories and vendor detection, the maintainer's own and the community's.
 
 Browse them at **[hub.wafmap.com](https://hub.wafmap.com)**.
 
-Each plugin is a YAML file: a category of test strings that `wafmap signatures` sends to a site, so you can see which ones its WAF blocks and which get through. Plugins hold data only, never code.
+Each plugin is a YAML file of one of two kinds: an **attack plugin**, a category of test strings that `wafmap signatures` sends to a site so you can see which ones its WAF blocks, or a **vendor plugin**, the signals `wafmap discover` uses to recognise a CDN, WAF or bot-protection vendor. Plugins hold data only, never code.
 
 ## Use a plugin
 
-You need wafmap 1.1.1 or later (`pipx install wafmap`). Test only sites you are authorised to test.
+wafmap comes with the official plugins in `plugins/wafmap/`. From wafmap 1.2.0, get newer ones from the Hub, checked against an index signed by the maintainer:
 
-Download one plugin into a folder of your own, read it, then load that folder:
+```bash
+wafmap plugins update               # official plugins
+wafmap plugins update --community   # also community plugins
+```
+
+Test only sites you are authorised to test. To load one plugin by hand (wafmap 1.1.1 or later), download it into a folder of your own, read it, then load that folder:
 
 ```bash
 mkdir -p hub-plugins
@@ -34,7 +39,7 @@ Each plugin's page on [hub.wafmap.com](https://hub.wafmap.com) shows its payload
 
 Every plugin is checked automatically and reviewed by the wafmap maintainer before it is merged. Review checks that a plugin is well formed, safe to send and sourced. It does not mean the plugin was validated against real WAFs in a lab, or that a blocked test string proves a site is protected. See [how wafmap reads results](https://github.com/wafmap/wafmap/blob/main/docs/METHODOLOGY.md).
 
-Plugins under `plugins/wafmap/` are written by the wafmap maintainer. Every other folder belongs to the GitHub user it is named after.
+Plugins under `plugins/wafmap/` are written by the wafmap maintainer and are the ones wafmap ships. Every other folder belongs to the GitHub user it is named after.
 
 ## Contribute a plugin
 
