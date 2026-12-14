@@ -722,3 +722,10 @@ def test_ip_range_updates_refuse_hand_written_ranges():
     text = 'name: X\nversion: "1.0.0"\nip_ranges:\n  - "104.16.0.0/13"\n'
     with pytest.raises(ValueError, match="written by hand"):
         update_ip_ranges.apply(text, "https://example.org/ips", ["104.24.0.0/14"], "2026-12-14")
+
+
+def test_community_vendor_plugins_cant_use_regular_expressions(tmp_path, capsys):
+    text = VENDOR + 'references: ["https://docs.some-cdn.example/h"]\ntype: cdn\npatterns:\n  - header: x-some\n' \
+                    '    regex: "^edge"\n'
+    errors, out = errors_for(tmp_path, capsys, {"plugins/alice/some-cdn.yaml": text})
+    assert errors >= 1 and "can't use regular expressions" in out

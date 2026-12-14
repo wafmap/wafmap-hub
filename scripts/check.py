@@ -496,6 +496,10 @@ def check_vendor(path: str, plugin: dict, report: Report) -> None:
     if "/" + OFFICIAL + "/" not in "/" + path:
         # A community block page decides which answers count as blocked in every signatures run that
         # loads it: generic text such as "error" would turn application errors into blocks.
+        patterns = [p for key in (plugin.get("patterns"), block.get("headers")) for p in as_list(key)]
+        if block.get("body_regex") or any(isinstance(p, dict) and "regex" in p for p in patterns):
+            report.error(path, "community vendor plugins can't use regular expressions (regex, body_regex); "
+                               "use contains, a header name, cookies or block-page text")
         if block.get("body") and not block.get("status"):
             report.error(path, "a block_page with body text needs a status list too, so ordinary pages that "
                                "happen to contain the text don't count as blocked")
