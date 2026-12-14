@@ -1,0 +1,89 @@
+# Contributing a plugin
+
+Thanks for adding to the Hub. A plugin here is a YAML file: a category of test strings that `wafmap signatures` sends, and the details that describe them. The [plugin format](https://github.com/wafmap/wafmap#attack-plugin) is documented in the wafmap README.
+
+The Hub accepts **attack plugins** only. To report a CDN, WAF or bot-protection vendor wafmap misses, use [wafmap's missing vendor form](https://github.com/wafmap/wafmap/issues/new?template=missing-vendor.yml).
+
+## 1. Write the plugin
+
+Put it at `plugins/<your-github-handle>/<id>.yaml`, all in lowercase. The folder is your GitHub handle, and the file name is the plugin's `id`.
+
+```yaml
+schema_version: "1"
+id: example-category                  # the file name, without .yaml
+version: "1.0.0"                      # bump it whenever the content changes
+author: your-github-handle            # the folder name
+license: Apache-2.0                   # Hub plugins are Apache-2.0
+references:                           # public https:// sources for the payloads
+  - "https://owasp.org/..."
+min_wafmap_version: "1.1.0"           # the oldest wafmap the plugin works with
+tags: [injection]
+
+name: EXAMPLE_CATEGORY                # what users pass to --only; unique in the Hub and in wafmap
+description: What this category tests, in one or two sentences.
+cwe: "Example weakness (CWE-000)"
+request:
+  param: "q"
+match_criteria:
+  error_signatures:                   # app error text: the payload reached the app
+    - "<error message the app prints>"
+payloads:
+  - id: first_case
+    payload: "<test string>"
+    description: What this payload checks
+```
+
+## 2. What a plugin must meet
+
+Checked automatically on every pull request:
+
+- `wafmap plugins validate --strict` passes, with no errors.
+- The path is `plugins/<author>/<id>.yaml`, and `author` and `id` match it.
+- `license` is `Apache-2.0`, and `schema_version`, `min_wafmap_version` and `description` are set.
+- `name` isn't used by another Hub plugin or by a plugin bundled with wafmap.
+- The file is at most 64 KB, with at most 50 payloads.
+- No payload makes the target contact a real host. Use `wafmap.invalid` (or another reserved name such as `example.com`) for any host name in a payload.
+- No payload is destructive: nothing that deletes data or files, or shuts anything down.
+- Pull requests only change files in your own folder, `plugins/<your-github-handle>/`.
+
+Checked by the reviewer:
+
+- **Each payload is a test string, not an exploit.** It should trigger a WAF rule without harming the target. For a CVE, use a test request the vendor published, or a string verified in a lab. Recently disclosed CVEs that are still being exploited wait until such a test request exists: a string a WAF would block for them is often close to a working exploit. This is the same rule wafmap follows for its own plugins ([methodology](https://github.com/wafmap/wafmap/blob/main/docs/METHODOLOGY.md#which-cve-test-content-wafmap-publishes)).
+- **Sources are public and support the payloads.** Link advisories, vendor documentation or well-known references, not private write-ups.
+- **The category is something a WAF should block,** not ordinary requests.
+- **Payloads that make the target wait** (`SLEEP`, `pg_sleep`, `WAITFOR DELAY`, `BENCHMARK`) need a short delay and a good reason.
+- **You wrote it, or may contribute it** under Apache-2.0 (see sign-off below).
+
+Test your plugin only against sites you are authorised to test, such as your own lab:
+
+```bash
+pipx install wafmap
+wafmap plugins validate --strict plugins/your-github-handle/
+wafmap signatures https://your-lab.example --plugins plugins/your-github-handle --only EXAMPLE_CATEGORY
+```
+
+## 3. Sign off your commits
+
+Every commit needs a `Signed-off-by` line, which certifies the [Developer Certificate of Origin](https://developercertificate.org/): that you wrote the change or otherwise have the right to submit it under the project's licence. `git commit -s` adds it:
+
+```
+Signed-off-by: Your Name <you@example.com>
+```
+
+The email must be the commit's author email. To sign off commits you have already made: `git rebase --signoff main`, then force-push your branch.
+
+No contributor agreement is needed beyond this.
+
+## 4. Open a pull request
+
+One plugin per pull request makes review quicker. Say how you tested it and against what (a lab, a WAF product and version), without naming sites you don't own.
+
+Review is done by one maintainer, usually within a week. The maintainer may ask for changes, and may decline a plugin that doesn't meet the criteria above.
+
+## Updating and removing plugins
+
+To change a plugin, edit it in a pull request and bump its `version`. To remove one of yours, open a pull request deleting it. The maintainer may remove a plugin that turns out to be unsafe, wrong or not licensed as stated; see [SECURITY.md](SECURITY.md).
+
+## The code in this repository
+
+The scripts that check plugins and build [hub.wafmap.com](https://hub.wafmap.com) are maintained by the wafmap maintainer. Pull requests are for plugins; open an issue to suggest changes to the scripts or the site.

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report an unsafe or malicious plugin
+    url: https://github.com/wafmap/wafmap-hub/security/advisories/new
+    about: Report it privately, not in a public issue.
+  - name: wafmap is missing a CDN, WAF or bot-protection vendor
+    url: https://github.com/wafmap/wafmap/issues/new?template=missing-vendor.yml
+    about: Vendor detection lives in wafmap itself.

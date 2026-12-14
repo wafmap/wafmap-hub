@@ -1,0 +1,15 @@
+// hub.wafmap.com: the Hub catalogue. Static files only, no Worker code.
+// scripts/build.py writes them to site/; only that folder is published.
+{
+  "$schema": "https://unpkg.com/wrangler@4.173.1/config-schema.json",
+  "name": "wafmap-hub",
+  "compatibility_date": "2026-12-14",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "hub.wafmap.com", "custom_domain": true }],
+  "assets": {
+    "directory": "./site",
+    "html_handling": "drop-trailing-slash",
+    "not_found_handling": "404-page"
+  }
+}

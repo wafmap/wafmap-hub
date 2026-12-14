@@ -1,0 +1,3 @@
+# GitHub accounts that may change any file, including plugins/wafmap/ and the scripts.
+# One login per line. The pull-request check reads this file from the base branch, not from the pull request.
+waffles-hq

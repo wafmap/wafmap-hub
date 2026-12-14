@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://hub.wafmap.com/sitemap.xml

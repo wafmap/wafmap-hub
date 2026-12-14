@@ -1,0 +1,65 @@
+# Checks every pull request and push to main. Read-only, no secrets: pull_request runs
+# with a read-only token, and GitHub asks the maintainer to approve a first-time
+# contributor's run. Never switch this to pull_request_target.
+#
+# The checker always comes from the base branch, never from the pull request, so a pull
+# request can't change the rules it is checked against. The pull request's files are only
+# read as data (YAML, through yaml.safe_load and wafmap plugins validate).
+name: Check plugins
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the pull request (data only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the trusted checker from the base branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install wafmap and the checker's tools
+        run: pip install --disable-pip-version-check -r trusted/requirements.txt
+
+      - name: Test the checker
+        working-directory: trusted
+        run: python -m pytest -q
+
+      - name: Check the plugins
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          if [ -n "$BASE" ]; then
+            python -I trusted/scripts/check.py --root pr --base "$BASE" --head "$HEAD" --pr-author "$AUTHOR"
+          else
+            python -I trusted/scripts/check.py --root pr
+          fi
+
+      - name: Build the catalogue
+        run: python -I trusted/scripts/build.py --root pr --out site

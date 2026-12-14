@@ -1,0 +1,31 @@
+name: A plugin is wrong or broken
+description: A payload that doesn't work, a wrong source, a plugin wafmap skips.
+labels: [plugin-problem]
+body:
+  - type: input
+    id: plugin
+    attributes:
+      label: Plugin
+      description: Its path or its page on hub.wafmap.com.
+      placeholder: plugins/wafmap/nosql-injection.yaml
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is wrong
+      description: What you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: wafmap version
+      description: The output of `wafmap --version`.
+      placeholder: wafmap 1.1.1
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The relevant output, without the names of sites you don't own.
+      render: text

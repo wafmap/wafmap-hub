@@ -1,0 +1,18 @@
+name: Suggest a plugin
+description: A category of test strings the Hub doesn't have yet.
+labels: [plugin-request]
+body:
+  - type: input
+    id: category
+    attributes:
+      label: Category
+      placeholder: Server-side request forgery to internal addresses
+    validations:
+      required: true
+  - type: textarea
+    id: sources
+    attributes:
+      label: Public sources
+      description: Advisories, vendor docs or references that describe the test strings. For a CVE, a test request the vendor published.
+    validations:
+      required: true
