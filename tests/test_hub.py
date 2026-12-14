@@ -583,7 +583,7 @@ def test_vendor_plugins_get_their_own_pages(tmp_path):
     assert "Some CDN (Edge)" in listing
     assert '<section class="kind" data-kind="attack" aria-labelledby="kind-attack" hidden>' in listing
     home = (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
-    assert "Some CDN (Edge)" in home and "HUB_SAMPLE" in home
+    assert "Some CDN (Edge)" in home and "HUB_<wbr>SAMPLE" in home
     page = (tmp_path / "site" / "plugins" / "alice" / "some-cdn.html").read_text(encoding="utf-8")
     assert "&lt;b&gt;" in page and "<b>" not in page.split("<main", 1)[1] and "104.16.0.0/13" in page
 
@@ -737,9 +737,10 @@ def test_community_vendor_plugins_cant_use_regular_expressions(tmp_path, capsys)
 
 
 def _catalogue_cards(page):
-    return re.findall(r'<li class="card" data-kind="(\w+)" data-group="([\w-]+)" data-source="(\w+)" '
-                      r'data-added="(\d+)"[^>]*>\s*<a href="/plugins/[^"]+">\s*<span class="card-top"><span '
-                      r'class="card-name[^"]*">([^<]+)</span>', page)
+    cards = re.findall(r'<li class="card" data-kind="(\w+)" data-group="([\w-]+)" data-source="(\w+)" '
+                       r'data-added="(\d+)"[^>]*>\s*<a href="/plugins/[^"]+">\s*<span '
+                       r'class="card-name[^"]*">(.+?)</span>', page)
+    return [(*rest, name.replace("<wbr>", "")) for *rest, name in cards]
 
 
 def test_catalogue_groups_every_plugin(tmp_path):
@@ -797,7 +798,7 @@ def test_catalogue_dates_come_from_git(tmp_path):
     added = {name: int(t) for _, _, _, t, name in _catalogue_cards(page)}
     # An edit doesn't make a plugin new: the date is when its file first appeared.
     assert added == {"HUB_SAMPLE": 1796119200, "LATER": 1796896800}
-    assert "10 Dec 2026: 1 plugin added to the Hub." in page
+    assert 'Added 10 Dec 2026: <a href="/plugins/alice/later">LATER</a>.' in page
     assert "Added 1 Dec 2026" in page
 
 
@@ -806,3 +807,34 @@ def test_catalogue_without_git_has_no_dates(tmp_path):
     build.build(root, tmp_path / "site")
     page = (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
     assert 'data-added="0"' in page and 'class="banner"' not in page and "Added " not in page
+
+
+def test_catalogue_names_wrap_only_after_underscores(tmp_path):
+    root = repo(tmp_path / "r", {"plugins/alice/sample-plugin.yaml": plugin(name="HTTP_RESPONSE_SPLITTING")})
+    build.build(root, tmp_path / "site")
+    page = (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
+    assert "HTTP_<wbr>RESPONSE_<wbr>SPLITTING" in page
+    detail = (tmp_path / "site" / "plugins" / "alice" / "sample-plugin.html").read_text(encoding="utf-8")
+    assert "<h1>HTTP_<wbr>RESPONSE_<wbr>SPLITTING</h1>" in detail and "data-copy" in detail
+    assert "overflow-wrap: anywhere" not in (ROOT / "site_src" / "styles.css").read_text(encoding="utf-8").split(
+        ".card-name {", 1)[1].split("}", 1)[0]
+
+
+def test_catalogue_cards_only_show_what_differs(tmp_path):
+    root = repo(tmp_path / "r", {"plugins/wafmap/sample-plugin.yaml": plugin(author="wafmap"),
+                                 "plugins/alice/newer.yaml": plugin(id="newer", name="NEWER").replace(
+                                     'version: "1.0.0"', 'version: "1.2.0"')})
+    build.build(root, tmp_path / "site")
+    page = (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
+    assert "v1.0.0" not in page and "Official, by wafmap" not in page
+    assert "<span>v1.2.0</span>" in page and "Community, by alice" in page
+
+
+def test_catalogue_show_all_needs_more_than_two_hidden(tmp_path):
+    files = {f"plugins/alice/p{i}.yaml": plugin(id=f"p{i}", name=f"SQL_INJECTION_{i}", family="injection")
+             for i in range(8)}
+    build.build(repo(tmp_path / "a", files), tmp_path / "eight")
+    assert "Show all" not in (tmp_path / "eight" / "index.html").read_text(encoding="utf-8")
+    files["plugins/alice/p8.yaml"] = plugin(id="p8", name="SQL_INJECTION_8", family="injection")
+    build.build(repo(tmp_path / "b", files), tmp_path / "nine")
+    assert "Show all 9 Injection" in (tmp_path / "nine" / "index.html").read_text(encoding="utf-8")

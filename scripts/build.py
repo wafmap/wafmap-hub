@@ -224,9 +224,15 @@ def page(title: str, description: str, canonical: str, body: str, depth: int) ->
   <p>Plugins are reviewed before they are added, but not validated against real WAFs. Read a plugin before you run it, and test only sites you are authorised to test.</p>
   <p><a href="{REPO}/blob/main/SECURITY.md">Report an unsafe plugin</a> · <a href="{REPO}/blob/main/LICENSE">Apache-2.0</a> · <a href="/index.json">index.json</a></p>
 </div></footer>
+<script src="/app.js" defer></script>
 </body>
 </html>
 """
+
+
+def breakable(name: str) -> str:
+    """An attack name, escaped, that may wrap only after an underscore (never mid-word)."""
+    return e(name).replace("_", "_<wbr>")
 
 
 def family_of(plugin: dict) -> str:
@@ -278,7 +284,7 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
         items = sorted(items, key=lambda entry: entry["name"].lower())
         cards = "\n".join(card(entry, extras[entry["path"]]) for entry in items)
         more = (f'\n      <button type="button" class="more" data-more="{e(key)}" hidden>Show all {len(items)} '
-                f'{e(label)}</button>' if len(items) > CARDS_PER_GROUP else "")
+                f'{e(label)}</button>' if len(items) > CARDS_PER_GROUP + 2 else "")
         return f"""    <section class="group" data-group="{e(key)}" aria-labelledby="group-{e(key)}">
       <div class="group-head">
         <h3 id="group-{e(key)}">{e(label)} <span class="n" data-count>{len(items)}</span></h3>
@@ -303,11 +309,18 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
             for key, label in groups if any(group_of(x) == key for x in items))
 
     official = sum(1 for x in entries if x["channel"] == "official")
-    times = [extras[x["path"]]["added"] for x in entries if extras[x["path"]]["added"]]
-    newest = max(times) if times else 0
-    new_count = sum(1 for t in times if day(t) == day(newest)) if newest else 0
-    banner = (f"""<p class="banner"><span class="pill">New</span><span class="banner-text">{e(day(newest))}: {new_count} plugin{'s' if new_count != 1 else ''} added to the Hub.</span><a class="btn-ghost" href="/?sort=new" data-newest>See the newest</a></p>"""
-              if newest else "")
+    dated = sorted((extras[x["path"]]["added"], x["name"].lower()) for x in entries if extras[x["path"]]["added"])
+    banner = ""
+    if dated and day(dated[0][0]) != day(dated[-1][0]):
+        # News only once the Hub has a history: the plugins added on the most recent day, by name.
+        last = day(dated[-1][0])
+        latest = sorted((x for x in entries if extras[x["path"]]["added"] and day(extras[x["path"]]["added"]) == last),
+                        key=lambda x: x["name"].lower())
+        names = ", ".join(f'<a href="/plugins/{e(x["author"])}/{e(x["id"])}">'
+                          f'{breakable(x["name"]) if x["kind"] == "attack" else e(x["name"])}</a>' for x in latest[:3])
+        more = f" and {len(latest) - 3} more" if len(latest) > 3 else ""
+        banner = (f'<p class="banner"><span class="pill">New</span><span class="banner-text">Added {e(last)}: '
+                  f'{names}{more}.</span><a class="btn-ghost" href="/?sort=new" data-newest>See the newest</a></p>')
     vendor_only = kind == "vendor"
     tabs = [("all", "/", "All", len(entries)), ("attack", "/?kind=attack", "Attack categories", len(attacks)),
             ("vendor", "/vendors", "Vendors", len(vendors))]
@@ -328,14 +341,11 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
 {banner}
 <div class="catalogue" id="catalogue" data-kind="{e(kind)}" data-per-group="{CARDS_PER_GROUP}">
   <aside class="filters" id="filters" aria-label="Filters" hidden>
-    <label class="field"><span>Search</span>
-      <input id="search" type="search" placeholder="Name, weakness, tag, vendor" autocomplete="off" maxlength="100">
-    </label>
-    <fieldset>
+    <fieldset data-kind="attack">
       <legend>Attack families</legend>
 {checks([(k, v[0]) for k, v in FAMILIES.items()], attacks)}
     </fieldset>
-    <fieldset>
+    <fieldset data-kind="vendor">
       <legend>Vendor types</legend>
 {checks(list(VENDOR_TYPES.items()), vendors)}
     </fieldset>
@@ -348,10 +358,15 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
     </fieldset>
   </aside>
   <div class="results">
+    <label class="search" id="search-box" hidden><span class="visually-hidden">Search plugins</span>
+      <input id="search" type="search" placeholder="Search plugins, CWEs, vendors" autocomplete="off" maxlength="100">
+    </label>
     <div class="toolbar">
       <nav class="tabs" id="tabs" aria-label="Plugin kind" hidden>
 {tab_links}
       </nav>
+      <div class="tools">
+      <button type="button" class="btn-ghost filter-toggle" id="filter-toggle" aria-controls="filters" aria-expanded="false" hidden>Filters</button>
       <label class="sort" id="sort-box" hidden>Sort
         <select id="sort">
           <option value="group">By family and type</option>
@@ -360,6 +375,7 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
           <option value="payloads">Most payloads</option>
         </select>
       </label>
+      </div>
     </div>
     <div class="active" id="active" hidden>
       <span class="result-count" id="result-count" aria-live="polite"></span>
@@ -391,8 +407,7 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
     <li>Run a category: <code>wafmap signatures https://your-test-site.example --only NAME</code></li>
   </ol>
   <p>Or read a plugin, download it into a folder of your own and pass <code>--plugins FOLDER</code>. To add or fix one, see <a href="{REPO}/blob/main/CONTRIBUTING.md">how to contribute a plugin</a>.</p>
-</section>
-<script src="/app.js" defer></script>"""
+</section>"""
     if vendor_only:
         return page("wafmap Hub: vendor plugins for wafmap",
                     "Vendor detection plugins for wafmap: how it identifies the CDN, WAF and bot protection in front of a site.",
@@ -442,7 +457,7 @@ def vendor_page(plugin: dict, entry: dict) -> str:
     body = f"""<nav class="crumbs" aria-label="Breadcrumb"><a href="/vendors">Vendors</a> / {e(author)} / {e(plugin_id)}</nav>
 <article class="plugin">
   <header>
-    <h1>{e(entry['name'])}</h1>
+    <h1 class="vendor-name">{e(entry['name'])}</h1>
     <p class="lead">{e(entry['description'])}</p>
   </header>
   <div class="columns">
@@ -477,16 +492,18 @@ def card(entry: dict, extra: dict) -> str:
     cwe = re.search(r"CWE-[0-9]{1,6}", entry["cwe"])
     search = " ".join([entry["name"], entry["id"], entry["author"], entry["description"], entry["cwe"], badge,
                        *entry["tags"], *entry["cve"]]).lower()
-    meta = [f"v{e(entry['version'])}"]
+    meta = [] if entry["version"] == "1.0.0" else [f"v{e(entry['version'])}"]
     if attack:
         meta.append(f"{e(entry['payloads'])} payload{'s' if entry['payloads'] != 1 else ''}")
     if cwe:
         meta.append(e(cwe.group(0)))
-    meta.append(f"{CHANNEL_LABELS[entry['channel']]}, by {e(entry['author'])}")
+    if entry["channel"] != "official":
+        meta.append(f"{CHANNEL_LABELS[entry['channel']]}, by {e(entry['author'])}")
     added = (f'<span class="added" hidden>Added {e(day(extra["added"]))}</span>' if extra["added"] else "")
     return f"""        <li class="card" data-kind="{'attack' if attack else 'vendor'}" data-group="{e(group)}" data-source="{e(entry['channel'])}" data-added="{extra['added']}" data-payloads="{e(entry['payloads'])}" data-name="{e(entry['name'].lower())}" data-search="{e(search)}">
           <a href="/plugins/{e(entry['author'])}/{e(entry['id'])}">
-            <span class="card-top"><span class="card-name{'' if attack else ' vendor'}">{e(entry['name'])}</span><span class="badge">{e(badge)}</span></span>
+            <span class="card-name{'' if attack else ' vendor'}">{breakable(entry['name']) if attack else e(entry['name'])}</span>
+            <span class="badge">{e(badge)}</span>
             <span class="card-desc">{e(entry['description'])}</span>
             <span class="card-meta">{"".join(f"<span>{m}</span>" for m in meta)}{added}</span>
           </a>
@@ -532,7 +549,7 @@ def plugin_page(plugin: dict, entry: dict) -> str:
     body = f"""<nav class="crumbs" aria-label="Breadcrumb"><a href="/">Plugins</a> / {e(author)} / {e(plugin_id)}</nav>
 <article class="plugin">
   <header>
-    <h1>{e(entry['name'])}</h1>
+    <h1>{breakable(entry['name'])}</h1>
     <p class="lead">{e(entry['description'])}</p>
   </header>
   <div class="columns">
@@ -540,9 +557,9 @@ def plugin_page(plugin: dict, entry: dict) -> str:
       <section aria-labelledby="use-heading">
         <h2 id="use-heading">Use it</h2>
         <p>Read the plugin first. Then download it into a folder of your own and run it against a site you are authorised to test:</p>
-        <pre class="command"><code>mkdir -p {folder}
+        <div class="command" data-copy><pre><code>mkdir -p {folder}
 {e(download)}
-{e(run)}</code></pre>
+{e(run)}</code></pre></div>
         <p class="links"><a href="/plugins/{e(author)}/{e(plugin_id)}.yaml">Download the YAML</a> · <a href="{e(entry['source'])}">View the source and history on GitHub</a></p>
       </section>
       <section aria-labelledby="payloads-heading">

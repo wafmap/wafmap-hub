@@ -1,4 +1,23 @@
-// The catalogue's filters, sorting and "Show all". Without JavaScript every group shows in full.
+// Copy buttons on plugin pages, and the catalogue's filters, sorting and "Show all".
+// Without JavaScript every group shows in full and commands can still be selected by hand.
+(function () {
+  "use strict";
+  Array.prototype.forEach.call(document.querySelectorAll("[data-copy]"), function (box) {
+    if (!navigator.clipboard) return;
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "copy";
+    button.textContent = "Copy commands";
+    button.addEventListener("click", function () {
+      navigator.clipboard.writeText(box.querySelector("code").textContent).then(function () {
+        button.textContent = "Copied";
+        setTimeout(function () { button.textContent = "Copy commands"; }, 2000);
+      }, function () { button.textContent = "Select the text to copy it"; });
+    });
+    box.appendChild(button);
+  });
+})();
+
 (function () {
   "use strict";
   var root = document.getElementById("catalogue");
@@ -20,9 +39,16 @@
   var groups = Array.prototype.slice.call(root.querySelectorAll("section.group"));
   var cards = Array.prototype.slice.call(root.querySelectorAll("section.group .card"));
   var open = {};
+  var filters = document.getElementById("filters");
+  var toggle = document.getElementById("filter-toggle");
+  var fieldsets = Array.prototype.slice.call(filters.querySelectorAll("fieldset[data-kind]"));
+  var kindOf = {};
+  fieldsets.forEach(function (f) {
+    f.querySelectorAll('input[name="group"]').forEach(function (b) { kindOf[b.value] = f.getAttribute("data-kind"); });
+  });
   var state = { kind: root.getAttribute("data-kind") || "all", q: "", sort: "group", source: "all", groups: {} };
 
-  ["filters", "tabs", "sort-box", "active"].forEach(function (id) { document.getElementById(id).hidden = false; });
+  ["filters", "tabs", "sort-box", "active", "search-box", "filter-toggle"].forEach(function (id) { document.getElementById(id).hidden = false; });
 
   var labels = {};
   groupBoxes.forEach(function (box) { labels[box.value] = box.parentNode.querySelector("span").textContent; });
@@ -67,9 +93,11 @@
           var all = Array.prototype.slice.call(g.querySelectorAll(".card"));
           var hits = all.filter(function (c) { return matches(c, false); });
           all.forEach(function (c) { c.hidden = true; });
+          // Never hide just one or two cards behind "Show all".
+          var limit = hits.length <= per + 2 ? hits.length : per;
           hits.forEach(function (c) {
             visible += 1;
-            c.hidden = !(open[key] || searching || visible <= per);
+            c.hidden = !(open[key] || searching || visible <= limit);
             var added = c.querySelector(".added");
             if (added) added.hidden = true;
           });
@@ -77,7 +105,7 @@
           g.querySelector("[data-count]").textContent = hits.length;
           var more = g.querySelector(".more");
           if (more) {
-            more.hidden = searching || hits.length <= per;
+            more.hidden = searching || hits.length <= per + 2;
             more.textContent = open[key] ? "Show fewer" : "Show all " + hits.length + " " + labels[key];
             more.setAttribute("aria-expanded", open[key] ? "true" : "false");
           }
@@ -117,6 +145,14 @@
       });
     });
     if (state.source !== "all") chip(state.source === "official" ? "Official" : "Community", "Show every source", function () { setSource("all"); });
+    fieldsets.forEach(function (f) {
+      var off = state.kind !== "all" && f.getAttribute("data-kind") !== state.kind;
+      f.disabled = off;
+      f.classList.toggle("off", off);
+    });
+    var picked = Object.keys(state.groups).filter(function (k) { return state.groups[k]; }).length +
+      (state.source !== "all" ? 1 : 0);
+    toggle.textContent = picked ? "Filters (" + picked + ")" : "Filters";
     clear.hidden = !(chips.childNodes.length || state.kind !== (root.getAttribute("data-kind") || "all"));
   }
 
@@ -137,7 +173,6 @@
   groupBoxes.forEach(function (box) {
     box.addEventListener("change", function () {
       state.groups[box.value] = box.checked;
-      if (box.checked) state.kind = "all";  // picking a family or type shows it, whichever tab was open
       render();
     });
   });
@@ -146,9 +181,11 @@
     tab.addEventListener("click", function (ev) {
       ev.preventDefault();
       state.kind = tab.getAttribute("data-kind");
-      // A family or type picked under the other kind would leave nothing: a tab starts from its whole kind.
-      state.groups = {};
-      groupBoxes.forEach(function (b) { b.checked = false; });
+      // Families or types of the other kind would leave nothing: drop them (their boxes are dimmed).
+      Object.keys(state.groups).forEach(function (k) {
+        if (state.kind !== "all" && kindOf[k] !== state.kind) state.groups[k] = false;
+      });
+      groupBoxes.forEach(function (b) { b.checked = !!state.groups[b.value]; });
       render();
     });
   });
@@ -158,6 +195,11 @@
     more.addEventListener("click", function () { var k = g.getAttribute("data-group"); open[k] = !open[k]; render(); });
   });
   clear.addEventListener("click", clearAll);
+  toggle.addEventListener("click", function () {
+    var opening = !filters.classList.contains("open");
+    filters.classList.toggle("open", opening);
+    toggle.setAttribute("aria-expanded", opening ? "true" : "false");
+  });
   document.getElementById("clear-empty").addEventListener("click", clearAll);
   var newest = document.querySelector("[data-newest]");
   if (newest) newest.addEventListener("click", function (ev) {
