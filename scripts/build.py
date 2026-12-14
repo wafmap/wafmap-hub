@@ -7,22 +7,26 @@ Build hub.wafmap.com: a static catalogue of the Hub's plugins.
 Writes, for every plugin in plugins/<author>/<id>.yaml (attack categories and vendor detection):
   site/plugins/<author>/<id>.html   its page
   site/plugins/<author>/<id>.yaml   the file itself, to download
-plus site/index.html (attack plugins, searchable), site/vendors.html (vendor plugins),
-site/index.json (the machine-readable index),
+plus site/index.html (the catalogue: every plugin, grouped by attack family and vendor type, with
+filters and sorting in app.js), site/vendors.html (the same catalogue opened on vendors),
+site/index.json (the machine-readable index, which scripts/sign.py signs),
 the 404 page, sitemap, security headers, styles, script and brand icons.
 
 Everything taken from a plugin is HTML-escaped; only https:// references become links.
-The output depends only on the plugin files, so two builds of the same commit are identical.
+The output depends only on the commit (the plugin files, and git history for the date each plugin
+was first added), so two builds of the same commit are identical.
 Uses only the standard library, PyYAML and the installed wafmap (for its brand icons).
 """
 
 import argparse
+import datetime as dt
 import hashlib
 import html
 import json
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 from importlib import resources
 from pathlib import Path
@@ -49,6 +53,27 @@ MAX_INDEX_BYTES = 512 * 1024
 MAX_INDEX_PLUGINS = 1500
 CHANNEL_LABELS = {"official": "Official", "community": "Community"}
 VENDOR_TYPES = {"cdn": "CDN / edge", "waf": "WAF", "bot": "Bot protection", "other": "Other infrastructure"}
+VENDOR_BLURBS = {"cdn": "Networks that cache and serve the site.", "waf": "Firewalls that filter requests.",
+                 "bot": "Services that challenge automated clients.",
+                 "other": "Load balancers, gateways and hosting platforms."}
+# Attack families for the catalogue. A plugin may name one with an optional `family` field (one of
+# these keys); otherwise its name is looked up here, and anything else goes under "other".
+FAMILIES = {
+    "injection": ("Injection", "Strings that try to change a query or command the app runs."),
+    "client-side": ("Client-side", "Scripts and headers aimed at the visitor\u2019s browser."),
+    "server-side": ("Server-side and files", "Requests that make the server fetch, include or reveal files."),
+    "evasion": ("Evasion and scanners", "Tricks to slip past signatures, and scanner or malware traffic."),
+    "other": ("Other attacks", "Categories that don\u2019t fit the families above."),
+}
+FAMILY_OF = {name: family for family, names in {
+    "injection": ["SQL_INJECTION", "NOSQL_INJECTION", "COMMAND_EXECUTION", "LDAP_INJECTION", "XPATH_INJECTION",
+                  "SERVER_SIDE_CODE_INJECTION", "LOG4SHELL", "AUTH_ATTACK"],
+    "client-side": ["XSS_INLINE", "HTTP_RESPONSE_SPLITTING", "PROTOTYPE_POLLUTION"],
+    "server-side": ["SSRF", "XXE", "REMOTE_FILE_INCLUDE", "PATH_TRAVERSAL", "OTHER_APP_ATTACK", "PREDICTABLE_RESOURCE"],
+    "evasion": ["DETECTION_EVASION", "NON_BROWSER_CLIENT", "VULNERABILITY_SCAN", "TROJAN_BACKDOOR_SPYWARE"],
+}.items() for name in names}
+CARDS_PER_GROUP = 6  # app.js shows this many per group until "Show all"; without JavaScript every card shows
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
 def e(value) -> str:
@@ -185,7 +210,7 @@ def page(title: str, description: str, canonical: str, body: str, depth: int) ->
 <header class="site-header"><div class="wrap">
   <a class="logo" href="/" aria-label="wafmap Hub home"><img src="/wafmap-logo-dark.svg" alt="wafmap" width="142" height="32"><span>Hub</span></a>
   <nav aria-label="Main">
-    <a href="/">Attack plugins</a>
+    <a href="/">Plugins</a>
     <a href="/vendors">Vendors</a>
     <a href="{REPO}/blob/main/CONTRIBUTING.md">Contribute</a>
     <a href="{WAFMAP}">wafmap</a>
@@ -204,26 +229,160 @@ def page(title: str, description: str, canonical: str, body: str, depth: int) ->
 """
 
 
-def index_page(entries: List[dict]) -> str:
-    entries = [entry for entry in entries if entry["kind"] == "attack"]
-    cards = "\n".join(card(entry) for entry in entries)
-    count = len(entries)
-    body = f"""<section class="intro">
-  <h1>Attack plugins for wafmap</h1>
-  <p class="lead">Each plugin is a category of test strings that <code>wafmap signatures</code> sends to a site you're authorised to test, to show which ones its WAF blocks and which get through. Plugins hold data only, never code.</p>
-</section>
-<section aria-labelledby="list-heading">
-  <div class="list-head">
-    <h2 id="list-heading">Plugins <span class="muted">(<span id="count">{count}</span>)</span></h2>
-    <label class="search"><span class="visually-hidden">Search plugins</span>
-      <input id="search" type="search" placeholder="Search by name, tag, weakness or author" autocomplete="off" hidden>
-    </label>
-  </div>
-  <ul class="cards" id="plugins">
+def family_of(plugin: dict) -> str:
+    """The catalogue group of a plugin: an attack family, or the vendor type."""
+    data = plugin["data"]
+    if plugin["kind"] == "detection":
+        vendor_type = str(data.get("type", "other")).lower()
+        return vendor_type if vendor_type in VENDOR_TYPES else "other"
+    family = data.get("family")
+    if isinstance(family, str) and family in FAMILIES:
+        return family
+    return FAMILY_OF.get(str(data.get("name", "")).upper(), "other")
+
+
+def added_times(root: Path) -> Dict[str, int]:
+    """When each plugin file was first added, from git history (Unix seconds), keyed by its path.
+    Empty when root isn't a git checkout: the catalogue then has no dates and Newest sorts by name."""
+    try:
+        result = subprocess.run(["git", "-c", "core.quotePath=false", "log", "--diff-filter=A", "--name-only",
+                                 "--format=%x00%at", "--", "plugins/"], cwd=root, capture_output=True, text=True,
+                                timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if result.returncode != 0:
+        return {}
+    times: Dict[str, int] = {}
+    for chunk in result.stdout.split("\x00")[1:]:
+        lines = [line.strip() for line in chunk.strip().splitlines() if line.strip()]
+        if not lines or not re.fullmatch(r"[0-9]{1,12}", lines[0]):
+            continue
+        for path in lines[1:]:
+            times[path] = int(lines[0])  # newest first, so the last write is the first addition
+    return times
+
+
+def day(seconds: int) -> str:
+    d = dt.datetime.fromtimestamp(seconds, dt.timezone.utc)
+    return f"{d.day} {MONTHS[d.month - 1]} {d.year}"
+
+
+def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "all") -> str:
+    """The catalogue: every plugin, grouped. kind "vendor" is the /vendors page: the same catalogue,
+    opened on vendors (without JavaScript it shows only them)."""
+    attacks = [entry for entry in entries if entry["kind"] == "attack"]
+    vendors = [entry for entry in entries if entry["kind"] == "detection"]
+    group_of = lambda entry: extras[entry["path"]]["group"]  # noqa: E731
+
+    def group_section(key: str, label: str, blurb: str, items: List[dict]) -> str:
+        items = sorted(items, key=lambda entry: entry["name"].lower())
+        cards = "\n".join(card(entry, extras[entry["path"]]) for entry in items)
+        more = (f'\n      <button type="button" class="more" data-more="{e(key)}" hidden>Show all {len(items)} '
+                f'{e(label)}</button>' if len(items) > CARDS_PER_GROUP else "")
+        return f"""    <section class="group" data-group="{e(key)}" aria-labelledby="group-{e(key)}">
+      <div class="group-head">
+        <h3 id="group-{e(key)}">{e(label)} <span class="n" data-count>{len(items)}</span></h3>
+        <p>{e(blurb)}</p>
+      </div>
+      <ul class="cards">
 {cards}
-  </ul>
-  <p class="empty" id="empty" hidden>No plugin matches that search.</p>
+      </ul>{more}
+    </section>"""
+
+    attack_groups = "\n".join(
+        group_section(key, label, blurb, [x for x in attacks if group_of(x) == key])
+        for key, (label, blurb) in FAMILIES.items() if any(group_of(x) == key for x in attacks))
+    vendor_groups = "\n".join(
+        group_section(key, label, VENDOR_BLURBS[key], [x for x in vendors if group_of(x) == key])
+        for key, label in VENDOR_TYPES.items() if any(group_of(x) == key for x in vendors))
+
+    def checks(groups: List[tuple], items: List[dict]) -> str:
+        return "\n".join(
+            f'          <label class="check"><input type="checkbox" name="group" value="{e(key)}">'
+            f'<span>{e(label)}</span><span class="n">{sum(1 for x in items if group_of(x) == key)}</span></label>'
+            for key, label in groups if any(group_of(x) == key for x in items))
+
+    official = sum(1 for x in entries if x["channel"] == "official")
+    times = [extras[x["path"]]["added"] for x in entries if extras[x["path"]]["added"]]
+    newest = max(times) if times else 0
+    new_count = sum(1 for t in times if day(t) == day(newest)) if newest else 0
+    banner = (f"""<p class="banner"><span class="pill">New</span><span class="banner-text">{e(day(newest))}: {new_count} plugin{'s' if new_count != 1 else ''} added to the Hub.</span><a class="btn-ghost" href="/?sort=new" data-newest>See the newest</a></p>"""
+              if newest else "")
+    vendor_only = kind == "vendor"
+    tabs = [("all", "/", "All", len(entries)), ("attack", "/?kind=attack", "Attack categories", len(attacks)),
+            ("vendor", "/vendors", "Vendors", len(vendors))]
+    tab_links = "\n".join(
+        f'          <a href="{href}" data-kind="{key}"{" aria-current=\"page\"" if key == kind else ""}>{label} '
+        f'<span class="n" data-tab-count>{count}</span></a>' for key, href, label, count in tabs)
+    body = f"""<section class="hero">
+  <div class="hero-text">
+    <h1>Plugins for wafmap</h1>
+    <p class="lead">Attack categories test which requests a site's WAF blocks. Vendor plugins identify the CDN, WAF and bot protection in front of it. Every plugin is data only, reviewed, and cites its sources.</p>
+  </div>
+  <dl class="stats">
+    <div><dt>plugins</dt><dd>{len(entries)}</dd></div>
+    <div><dt>attack categories</dt><dd>{len(attacks)}</dd></div>
+    <div><dt>vendors</dt><dd>{len(vendors)}</dd></div>
+  </dl>
 </section>
+{banner}
+<div class="catalogue" id="catalogue" data-kind="{e(kind)}" data-per-group="{CARDS_PER_GROUP}">
+  <aside class="filters" id="filters" aria-label="Filters" hidden>
+    <label class="field"><span>Search</span>
+      <input id="search" type="search" placeholder="Name, weakness, tag, vendor" autocomplete="off" maxlength="100">
+    </label>
+    <fieldset>
+      <legend>Attack families</legend>
+{checks([(k, v[0]) for k, v in FAMILIES.items()], attacks)}
+    </fieldset>
+    <fieldset>
+      <legend>Vendor types</legend>
+{checks(list(VENDOR_TYPES.items()), vendors)}
+    </fieldset>
+    <fieldset>
+      <legend>Source</legend>
+      <label class="check"><input type="radio" name="source" value="all" checked><span>All</span><span class="n">{len(entries)}</span></label>
+      <label class="check"><input type="radio" name="source" value="official"><span>Official</span><span class="n">{official}</span></label>
+      <label class="check"><input type="radio" name="source" value="community"><span>Community</span><span class="n">{len(entries) - official}</span></label>
+      <p class="hint">Official plugins are the maintainer's and come with wafmap. Community plugins load only with <code>--community</code>.</p>
+    </fieldset>
+  </aside>
+  <div class="results">
+    <div class="toolbar">
+      <nav class="tabs" id="tabs" aria-label="Plugin kind" hidden>
+{tab_links}
+      </nav>
+      <label class="sort" id="sort-box" hidden>Sort
+        <select id="sort">
+          <option value="group">By family and type</option>
+          <option value="new">Newest first</option>
+          <option value="name">Name A&#8211;Z</option>
+          <option value="payloads">Most payloads</option>
+        </select>
+      </label>
+    </div>
+    <div class="active" id="active" hidden>
+      <span class="result-count" id="result-count" aria-live="polite"></span>
+      <span class="chips" id="chips"></span>
+      <button type="button" class="link-button" id="clear" hidden>Clear all</button>
+    </div>
+    <section class="kind" data-kind="attack" aria-labelledby="kind-attack"{" hidden" if vendor_only else ""}>
+      <h2 id="kind-attack">Attack categories</h2>
+      <p class="kind-blurb">What <code>wafmap signatures</code> sends, grouped by the weakness each category tests.</p>
+{attack_groups}
+    </section>
+    <section class="kind" data-kind="vendor" aria-labelledby="kind-vendor">
+      <h2 id="kind-vendor">Vendors</h2>
+      <p class="kind-blurb">What <code>wafmap discover</code> recognises, grouped by what the vendor does. They send nothing to the site.</p>
+{vendor_groups}
+    </section>
+    <section class="flat" id="flat" aria-label="Sorted plugins" hidden><ul class="cards" id="flat-list"></ul></section>
+    <div class="empty" id="empty" hidden>
+      <p>No plugin matches these filters.</p>
+      <button type="button" class="btn" id="clear-empty">Clear filters</button>
+    </div>
+  </div>
+</div>
 <section class="howto" aria-labelledby="use-heading">
   <h2 id="use-heading">Use a plugin</h2>
   <ol>
@@ -231,37 +390,16 @@ def index_page(entries: List[dict]) -> str:
     <li>Get the latest: <code>wafmap plugins update</code> (official), or <code>wafmap plugins update --community</code> to add community plugins. Every download is checked against an index signed by the maintainer.</li>
     <li>Run a category: <code>wafmap signatures https://your-test-site.example --only NAME</code></li>
   </ol>
-  <p>Or read a plugin, download it into a folder of your own and pass <code>--plugins FOLDER</code>.</p>
-  <p>To add your own, see <a href="{REPO}/blob/main/CONTRIBUTING.md">how to contribute a plugin</a>.</p>
+  <p>Or read a plugin, download it into a folder of your own and pass <code>--plugins FOLDER</code>. To add or fix one, see <a href="{REPO}/blob/main/CONTRIBUTING.md">how to contribute a plugin</a>.</p>
 </section>
 <script src="/app.js" defer></script>"""
-    return page("wafmap Hub: attack plugins for wafmap",
-                "Community attack plugins for wafmap: categories of test strings that show which attacks a site's WAF blocks.",
+    if vendor_only:
+        return page("wafmap Hub: vendor plugins for wafmap",
+                    "Vendor detection plugins for wafmap: how it identifies the CDN, WAF and bot protection in front of a site.",
+                    f"{SITE_URL}/vendors", body, 0)
+    return page("wafmap Hub: plugins for wafmap",
+                "Plugins for wafmap: attack categories that show which requests a site's WAF blocks, and vendor plugins that identify the CDN, WAF and bot protection in front of it.",
                 f"{SITE_URL}/", body, 0)
-
-
-def vendors_page(entries: List[dict]) -> str:
-    entries = [entry for entry in entries if entry["kind"] == "detection"]
-    groups = []
-    for vendor_type, label in VENDOR_TYPES.items():
-        items = [entry for entry in entries if entry["vendor_type"] == vendor_type]
-        if items:
-            groups.append(f'<h2 class="group">{e(label)} <span class="muted">({len(items)})</span></h2>\n'
-                          f'<ul class="cards">\n' + "\n".join(card(entry) for entry in items) + "\n</ul>")
-    body = f"""<section class="intro">
-  <h1>Vendor plugins for wafmap</h1>
-  <p class="lead"><code>wafmap discover</code> uses these plugins to identify the CDN, WAF, bot protection and other infrastructure in front of a site, from its response headers, cookies, DNS names, IP ranges and block pages. Each one cites its sources. They send nothing to the site.</p>
-</section>
-<section aria-label="Vendors">
-{chr(10).join(groups)}
-</section>
-<section class="howto" aria-labelledby="add-heading">
-  <h2 id="add-heading">Missing a vendor?</h2>
-  <p>wafmap 1.2.0 and later come with these plugins, and <code>wafmap plugins update</code> brings newer versions. To add or fix one, see <a href="{REPO}/blob/main/CONTRIBUTING.md">how to contribute a plugin</a>.</p>
-</section>"""
-    return page("wafmap Hub: vendor plugins for wafmap",
-                "Vendor detection plugins for wafmap: how it identifies the CDN, WAF and bot protection in front of a site.",
-                f"{SITE_URL}/vendors", body, 0)
 
 
 def vendor_page(plugin: dict, entry: dict) -> str:
@@ -331,24 +469,29 @@ def vendor_page(plugin: dict, entry: dict) -> str:
     return page(f"{entry['name']} · wafmap Hub", description, f"{SITE_URL}/plugins/{author}/{plugin_id}", body, 2)
 
 
-def card(entry: dict) -> str:
+def card(entry: dict, extra: dict) -> str:
     tags = "".join(f'<li>{e(tag)}</li>' for tag in entry["tags"])
-    search = " ".join([entry["name"], entry["id"], entry["author"], entry["description"],
-                       entry["cwe"], *entry["tags"], *entry["cve"]]).lower()
-    return f"""    <li class="card" data-search="{e(search)}">
-      <a href="/plugins/{e(entry['author'])}/{e(entry['id'])}">
-        <span class="card-name">{e(entry['name'])}</span>
-        <span class="card-desc">{e(entry['description'])}</span>
-        <span class="card-meta">{card_meta(entry)} · v{e(entry['version'])} · {CHANNEL_LABELS[entry['channel']]}, by {e(entry['author'])}</span>
-      </a>
-      {f'<ul class="tags" aria-label="Tags">{tags}</ul>' if tags else ''}
-    </li>"""
-
-
-def card_meta(entry: dict) -> str:
-    if entry["kind"] == "detection":
-        return e(VENDOR_TYPES.get(entry["vendor_type"], "Other infrastructure"))
-    return f"{e(entry['payloads'])} payload{'s' if entry['payloads'] != 1 else ''}"
+    attack = entry["kind"] == "attack"
+    group = extra["group"]
+    badge = FAMILIES[group][0] if attack else VENDOR_TYPES.get(group, "Other infrastructure")
+    cwe = re.search(r"CWE-[0-9]{1,6}", entry["cwe"])
+    search = " ".join([entry["name"], entry["id"], entry["author"], entry["description"], entry["cwe"], badge,
+                       *entry["tags"], *entry["cve"]]).lower()
+    meta = [f"v{e(entry['version'])}"]
+    if attack:
+        meta.append(f"{e(entry['payloads'])} payload{'s' if entry['payloads'] != 1 else ''}")
+    if cwe:
+        meta.append(e(cwe.group(0)))
+    meta.append(f"{CHANNEL_LABELS[entry['channel']]}, by {e(entry['author'])}")
+    added = (f'<span class="added" hidden>Added {e(day(extra["added"]))}</span>' if extra["added"] else "")
+    return f"""        <li class="card" data-kind="{'attack' if attack else 'vendor'}" data-group="{e(group)}" data-source="{e(entry['channel'])}" data-added="{extra['added']}" data-payloads="{e(entry['payloads'])}" data-name="{e(entry['name'].lower())}" data-search="{e(search)}">
+          <a href="/plugins/{e(entry['author'])}/{e(entry['id'])}">
+            <span class="card-top"><span class="card-name{'' if attack else ' vendor'}">{e(entry['name'])}</span><span class="badge">{e(badge)}</span></span>
+            <span class="card-desc">{e(entry['description'])}</span>
+            <span class="card-meta">{"".join(f"<span>{m}</span>" for m in meta)}{added}</span>
+          </a>
+          {f'<ul class="tags" aria-label="Tags">{tags}</ul>' if tags else ''}
+        </li>"""
 
 
 def plugin_page(plugin: dict, entry: dict) -> str:
@@ -447,6 +590,9 @@ def write(path: Path, text: str) -> None:
 def build(root: Path, out: Path) -> List[dict]:
     plugins = read_plugins(root)
     entries = [summary(plugin) for plugin in plugins]
+    times = added_times(root)
+    # Catalogue-only facts, kept out of index.json so the signed index doesn't change with the page.
+    extras = {plugin["path"]: {"group": family_of(plugin), "added": times.get(plugin["path"], 0)} for plugin in plugins}
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -462,8 +608,8 @@ def build(root: Path, out: Path) -> List[dict]:
         (folder / f"{entry['id']}.yaml").write_bytes(plugin["raw"])
         write(folder / f"{entry['id']}.html",
               plugin_page(plugin, entry) if entry["kind"] == "attack" else vendor_page(plugin, entry))
-    write(out / "index.html", index_page(entries))
-    write(out / "vendors.html", vendors_page(entries))
+    write(out / "index.html", catalogue_page(entries, extras))
+    write(out / "vendors.html", catalogue_page(entries, extras, kind="vendor"))
     write(out / "404.html", not_found_page())
     write(out / "sitemap.xml", sitemap(entries))
     index = {"schema": INDEX_SCHEMA, "hub": SITE_URL, "repository": REPO, "count": len(entries), "plugins": entries}

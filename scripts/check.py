@@ -77,6 +77,7 @@ SAFE_LINK = re.compile(r"https://[A-Za-z0-9.-]+(?:[/?#][^\s\"'<>]*)?")
 MAX_DESCRIPTION = 400
 MAX_REFERENCES = 10
 MAX_TAGS = 10
+FAMILIES = ("injection", "client-side", "server-side", "evasion", "other")  # as scripts/build.py groups them
 MAX_PLUGINS_PER_AUTHOR = 50  # the maintainer's own folder is exempt
 MIN_BLOCK_TEXT = 8
 TEXT_FIELDS = ("name", "description", "author", "license", "cwe", "id", "version")
@@ -436,6 +437,10 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
             if not isinstance(ref, str) or not SAFE_LINK.fullmatch(ref):
                 report.error(path, f"reference {str(ref)[:80]!r} must be a public https:// address with a plain "
                                    "host name (no port, spaces, quotes or < >)")
+    family = plugin.get("family")
+    if family is not None and family not in FAMILIES:
+        report.error(path, f"family must be one of {', '.join(FAMILIES)} (it groups the plugin on hub.wafmap.com); "
+                           "leave it out to let the Hub choose")
     tags = plugin.get("tags")
     if isinstance(tags, list) and len(tags) > MAX_TAGS:
         report.error(path, f"has {len(tags)} tags; the Hub allows at most {MAX_TAGS}")

@@ -1,6 +1,8 @@
 """Tests for the Hub's checker (scripts/check.py) and catalogue build (scripts/build.py)."""
 
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -577,8 +579,11 @@ def test_vendor_plugins_get_their_own_pages(tmp_path):
     kinds = {e["id"]: (e["kind"], e["vendor_type"]) for e in index["plugins"]}
     assert kinds == {"some-cdn": ("detection", "cdn"), "sample-plugin": ("attack", "")}
     listing = (tmp_path / "site" / "vendors.html").read_text(encoding="utf-8")
-    assert "Some CDN (Edge)" in listing and "HUB_SAMPLE" not in listing
-    assert "Some CDN" not in (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
+    # /vendors is the catalogue opened on vendors: without JavaScript the attack section is hidden.
+    assert "Some CDN (Edge)" in listing
+    assert '<section class="kind" data-kind="attack" aria-labelledby="kind-attack" hidden>' in listing
+    home = (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
+    assert "Some CDN (Edge)" in home and "HUB_SAMPLE" in home
     page = (tmp_path / "site" / "plugins" / "alice" / "some-cdn.html").read_text(encoding="utf-8")
     assert "&lt;b&gt;" in page and "<b>" not in page.split("<main", 1)[1] and "104.16.0.0/13" in page
 
@@ -729,3 +734,75 @@ def test_community_vendor_plugins_cant_use_regular_expressions(tmp_path, capsys)
                     '    regex: "^edge"\n'
     errors, out = errors_for(tmp_path, capsys, {"plugins/alice/some-cdn.yaml": text})
     assert errors >= 1 and "can't use regular expressions" in out
+
+
+def _catalogue_cards(page):
+    return re.findall(r'<li class="card" data-kind="(\w+)" data-group="([\w-]+)" data-source="(\w+)" '
+                      r'data-added="(\d+)"[^>]*>\s*<a href="/plugins/[^"]+">\s*<span class="card-top"><span '
+                      r'class="card-name[^"]*">([^<]+)</span>', page)
+
+
+def test_catalogue_groups_every_plugin(tmp_path):
+    vendor = VENDOR + 'references: ["https://docs.some-cdn.example/headers"]\ntype: waf\n' \
+                      'patterns:\n  - header: x-some\n'
+    root = repo(tmp_path / "r", {
+        "plugins/alice/some-cdn.yaml": vendor,
+        "plugins/alice/sample-plugin.yaml": plugin(),                              # not in the map: "other"
+        "plugins/alice/sql-thing.yaml": plugin(id="sql-thing", name="SQL_INJECTION"),  # mapped by name
+        "plugins/alice/own-family.yaml": plugin(id="own-family", name="OWN_FAMILY", family="client-side"),
+        "plugins/alice/bad-family.yaml": plugin(id="bad-family", name="BAD_FAMILY", family="nonsense"),
+    })
+    build.build(root, tmp_path / "site")
+    page = (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
+    cards = {name: (kind, group, source) for kind, group, source, _, name in _catalogue_cards(page)}
+    assert cards == {"Some CDN (Edge)": ("vendor", "waf", "community"), "HUB_SAMPLE": ("attack", "other", "community"),
+                     "SQL_INJECTION": ("attack", "injection", "community"),
+                     "OWN_FAMILY": ("attack", "client-side", "community"),
+                     "BAD_FAMILY": ("attack", "other", "community")}
+    for heading in ("Injection", "Client-side", "Other attacks", "WAF"):
+        assert f'>{heading} <span class="n" data-count>' in page
+    # Without JavaScript nothing is hidden: no card, group or "Show all" is hidden by the page itself.
+    assert '<li class="card" hidden' not in page and 'class="group" hidden' not in page
+    assert 'id="filters" aria-label="Filters" hidden' in page  # the filters only appear with JavaScript
+    assert "<script" not in page.replace('<script src="/app.js" defer></script>', "")
+    index = json.loads((tmp_path / "site" / "index.json").read_text(encoding="utf-8"))
+    assert not any("family" in entry or "group" in entry or "added" in entry for entry in index["plugins"])
+
+
+def test_catalogue_family_is_checked(tmp_path):
+    root = repo(tmp_path, {"plugins/alice/sample-plugin.yaml": plugin(family="nonsense")})
+    assert run_check(root).errors == 1
+    root = repo(tmp_path / "ok", {"plugins/alice/sample-plugin.yaml": plugin(family="evasion")})
+    assert run_check(root).errors == 0
+
+
+def test_catalogue_dates_come_from_git(tmp_path):
+    root = repo(tmp_path / "r", {"plugins/alice/sample-plugin.yaml": plugin()})
+    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_AUTHOR_DATE": "2026-12-01T10:00:00Z",
+           "GIT_COMMITTER_DATE": "2026-12-01T10:00:00Z", "PATH": os.environ["PATH"], "HOME": str(tmp_path)}
+    git = lambda *a: subprocess.run(["git", *a], cwd=root, env=env, check=True, capture_output=True)  # noqa: E731
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "first")
+    (root / "plugins/alice/sample-plugin.yaml").write_text(plugin().replace("1.0.0", "1.0.1"), encoding="utf-8")
+    (root / "plugins/alice/later.yaml").write_text(plugin(id="later", name="LATER"), encoding="utf-8")
+    env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = "2026-12-10T10:00:00Z"
+    git("add", "-A")
+    git("commit", "-qm", "second")
+    build.build(root, tmp_path / "a")
+    build.build(root, tmp_path / "b")
+    page = (tmp_path / "a" / "index.html").read_text(encoding="utf-8")
+    assert page == (tmp_path / "b" / "index.html").read_text(encoding="utf-8")
+    added = {name: int(t) for _, _, _, t, name in _catalogue_cards(page)}
+    # An edit doesn't make a plugin new: the date is when its file first appeared.
+    assert added == {"HUB_SAMPLE": 1796119200, "LATER": 1796896800}
+    assert "10 Dec 2026: 1 plugin added to the Hub." in page
+    assert "Added 1 Dec 2026" in page
+
+
+def test_catalogue_without_git_has_no_dates(tmp_path):
+    root = repo(tmp_path / "r", {"plugins/alice/sample-plugin.yaml": plugin()})
+    build.build(root, tmp_path / "site")
+    page = (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
+    assert 'data-added="0"' in page and 'class="banner"' not in page and "Added " not in page

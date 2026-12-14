@@ -21,6 +21,8 @@ references:                           # public https:// sources for the payloads
   - "https://owasp.org/..."
 min_wafmap_version: "1.1.0"           # the oldest wafmap the plugin works with
 tags: [injection]
+family: injection                     # optional: where hub.wafmap.com lists it (injection, client-side,
+                                      # server-side, evasion or other)
 
 name: EXAMPLE_CATEGORY                # what users pass to --only; unique in the Hub and in wafmap
 description: What this category tests, in one or two sentences.
