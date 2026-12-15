@@ -45,8 +45,10 @@ Checked automatically on every pull request:
 - `wafmap plugins validate --strict` passes, with no errors.
 - The path is `plugins/<author>/<id>.yaml`, and `author` and `id` match it.
 - `license` is `Apache-2.0`, and `schema_version`, `min_wafmap_version` and `description` are set.
-- `name` isn't used by another Hub plugin or by a plugin bundled with wafmap.
-- The file is at most 64 KB, with at most 50 payloads, written as plain YAML: no anchors or aliases (`&`, `*`) and no tags such as `!!binary`.
+- `version` is three plain numbers such as `1.0.0`, with no `-rc.1` or `+build` part.
+- `name` isn't used by another Hub plugin or by a plugin bundled with wafmap, and doesn't imitate one with lookalike or invisible characters.
+- The file is at most 64 KB, with at most 50 payloads, written as plain YAML: no anchors or aliases (`&`, `*`), no tags such as `!!binary` and no key given twice.
+- `description` is at most 400 characters, with at most 10 `references` and 10 `tags`. Your folder holds at most 50 plugins.
 - Every entry in `references` is a public `https://` address.
 - No payload makes the target contact a real host or a public IP address, whether in a URL, after `//` or `@`, or as the argument of a command such as `curl` or `nslookup`. Use `wafmap.invalid` (or another reserved name such as `example.com`) for any host name in a payload. This covers everything a payload sends, including header, cookie and form field names.
 - No payload is destructive: nothing that deletes data or files, or shuts anything down. The automatic check catches common forms only; the reviewer checks the rest.
@@ -96,15 +98,16 @@ cname: ["edge.example-cdn.net"]
 Checked automatically, on top of the rules above that apply to every plugin:
 
 - `type` is one of `cdn`, `waf`, `bot` or `other`, and `references` lists at least one public source.
-- Regular expressions are at most 200 characters, with no backreferences and nothing that repeats inside a repetition: they run against every site's headers, so they must stay fast. wafmap refuses such a plugin on load, too.
+- No regular expressions (`regex`, `body_regex`): they run against every site's headers and pages, so only the maintainer's plugins may use them. Use `contains`, a header name, cookies or block-page text instead. wafmap skips a community vendor plugin that has one, too.
 - `ip_ranges`, if given, are public networks no broader than a /8 (IPv4) or /16 (IPv6), at most 2,000 of them.
 - `cname` entries are DNS names; header, cookie and block-page text is at most 200 characters.
+- A `block_page` with `body` text also gives a `status` list, and each text is at least 8 characters that only the vendor's block page shows.
 
 Checked by the reviewer:
 
 - **Every signal is documented.** Vendor documentation or a well-established public fingerprint, linked in `references`. Leave a signal out rather than guess: a wrong one names a vendor that isn't there.
 - **Generic signals are marked `weight: weak`**, such as a header many products send. A vendor is confirmed by one strong signal or two different weak ones.
-- **Block pages give a `status`** whenever their text can also appear on ordinary pages.
+- **Block-page text is specific to the vendor,** not words an ordinary error page could show.
 
 Vendor plugins send nothing to the site, so the payload rules don't apply to them.
 

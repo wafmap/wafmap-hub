@@ -10,9 +10,9 @@ For a problem in wafmap itself, report it to [wafmap's repository](https://githu
 
 ## What happens next
 
-The maintainer aims to reply within a few days. A plugin that is unsafe or malicious is removed from the Hub straight away, which also takes it off [hub.wafmap.com](https://hub.wafmap.com). The removal is noted in the pull request that removes it.
+The maintainer aims to reply within a few days. A plugin that is unsafe or malicious is removed from the Hub straight away. The maintainer then publishes a new signed index without it, which takes it off [hub.wafmap.com](https://hub.wafmap.com). The removal is noted in the pull request that removes it.
 
-A copy someone has already downloaded stays on their machine: wafmap doesn't update plugins by itself. Check the Hub's commit history if you keep local copies.
+`wafmap plugins update` installs only what the current index lists, so the next update also removes the plugin from computers that got it that way, and wafmap refuses an older index that would bring it back. wafmap doesn't update plugins by itself, though: until you run an update, the plugin stays on your machine, and so does any copy you downloaded by hand or cloned. Check the Hub's commit history if you keep local copies.
 
 ## What the Hub checks
 
