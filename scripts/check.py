@@ -78,6 +78,12 @@ MAX_DESCRIPTION = 400
 MAX_REFERENCES = 10
 MAX_TAGS = 10
 FAMILIES = ("injection", "client-side", "server-side", "evasion", "other")  # as scripts/build.py groups them
+# Technique plugins (wafmap 1.4.0, `signatures --evasion`): their family is required and means how they
+# reshape a payload. They only reshape payloads the WAF already blocked, but the text a `replace` adds
+# goes to the target, so it gets the payload rules too.
+TECHNIQUE_FAMILIES = ("encoding", "syntax", "request")
+TECHNIQUE_MIN_WAFMAP = (1, 4, 0)
+MAX_VARIANTS = 20
 MAX_PLUGINS_PER_AUTHOR = 50  # the maintainer's own folder is exempt
 MIN_BLOCK_TEXT = 8
 TEXT_FIELDS = ("name", "description", "author", "license", "cwe", "id", "version")
@@ -230,8 +236,26 @@ def odd_value(value, depth: int = 0) -> Optional[str]:
 
 
 def kind_of(plugin: dict) -> str:
-    """'attack' (a list of payloads) or 'detection' (vendor signals)."""
-    return "attack" if "payloads" in plugin else "detection"
+    """'attack' (a list of payloads), 'technique' (variants, no payloads) or 'detection' (vendor
+    signals), as wafmap tells them apart."""
+    if "payloads" in plugin:
+        return "attack"
+    return "technique" if "variants" in plugin else "detection"
+
+
+def is_technique_file(root: Path, rel: Path) -> bool:
+    """True when the file parses as a technique plugin (for skipping it in an older validator)."""
+    plugin, _ = load(root, rel)
+    return isinstance(plugin, dict) and kind_of(plugin) == "technique"
+
+
+def validator_knows_techniques() -> bool:
+    """Whether the installed wafmap validates technique plugins (1.4.0 and later)."""
+    try:
+        from wafmap import plugin_schema
+    except ImportError:
+        return False
+    return hasattr(plugin_schema, "technique_findings")
 
 
 def name_key(kind: str, name: str) -> str:
@@ -252,7 +276,9 @@ def bundled_names() -> Dict[str, str]:
 
     loader.include_downloads = False  # only what ships with wafmap, never this computer's downloads
     names = {}
-    for kind, plugins in (("attack", loader.load_attack_plugins()), ("detection", loader.load_detection_plugins())):
+    techniques = getattr(loader, "load_evasion_plugins", lambda: [])()
+    for kind, plugins in (("attack", loader.load_attack_plugins()), ("detection", loader.load_detection_plugins()),
+                          ("technique", techniques)):
         for plugin in plugins:
             if isinstance(plugin, dict) and isinstance(plugin.get("name"), str):
                 names[name_key(kind, plugin["name"])] = plugin["name"]
@@ -407,14 +433,14 @@ def host_findings(text: str) -> Tuple[Set[str], Set[str]]:
     return errors, warnings
 
 
-def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
+def check_plugin(rel: Path, plugin: dict, report: Report, attack_texts: Iterable[dict] = ()) -> None:
     path = rel.as_posix()
     author, file_id = rel.parts[1], rel.stem
     if plugin.get("author") != author:
         report.error(path, f"author must be '{author}', the folder it is in")
     name = plugin.get("name")
     kind = kind_of(plugin)
-    if kind == "attack" and (not isinstance(name, str) or not NAME_RE.fullmatch(name)):
+    if kind in ("attack", "technique") and (not isinstance(name, str) or not NAME_RE.fullmatch(name)):
         report.error(path, "name must be 2-64 letters, digits or underscores, starting with a letter "
                            "(it is what users pass to --only)")
     if kind == "detection" and (not isinstance(name, str) or not VENDOR_NAME_RE.fullmatch(name) or "  " in name):
@@ -438,7 +464,10 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
                 report.error(path, f"reference {str(ref)[:80]!r} must be a public https:// address with a plain "
                                    "host name (no port, spaces, quotes or < >)")
     family = plugin.get("family")
-    if family is not None and family not in FAMILIES:
+    if kind == "technique":
+        if family not in TECHNIQUE_FAMILIES:
+            report.error(path, f"family is required for a technique plugin: one of {', '.join(TECHNIQUE_FAMILIES)}")
+    elif family is not None and family not in FAMILIES:
         report.error(path, f"family must be one of {', '.join(FAMILIES)} (it groups the plugin on hub.wafmap.com); "
                            "leave it out to let the Hub choose")
     tags = plugin.get("tags")
@@ -452,11 +481,16 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
         report.error(path, f"description is {len(description)} characters; keep it under {MAX_DESCRIPTION}")
     metadata = [plugin.get(key) for key in TEXT_FIELDS] + [references, tags, plugin.get("cve")]
     metadata += [p.get("description") for p in plugin.get("payloads") or [] if isinstance(p, dict)]
+    metadata += [[v.get("id"), v.get("description")] for v in as_list(plugin.get("variants")) if isinstance(v, dict)]
+    metadata += [plugin.get("applies_to")]
     if any(hidden_characters(text) for text in _strings(metadata)):
         report.error(path, "has control or invisible characters (such as a right-to-left override) in its name, "
                            "description or other details")
     if kind == "detection":
         check_vendor(path, plugin, report)
+        return
+    if kind == "technique":
+        check_technique(path, plugin, report, attack_texts)
         return
     payloads = plugin.get("payloads") if isinstance(plugin.get("payloads"), list) else []
     if len(payloads) > MAX_PAYLOADS:
@@ -477,6 +511,76 @@ def check_plugin(rel: Path, plugin: dict, report: Report) -> None:
 
 def as_list(value) -> list:
     return value if isinstance(value, list) else []
+
+
+def replacements(plugin: dict) -> Iterable[Tuple[str, Dict[str, str]]]:
+    """(variant id, its replace mapping) for every replace step of a technique plugin."""
+    for variant in as_list(plugin.get("variants")):
+        if not isinstance(variant, dict):
+            continue
+        for step in as_list(variant.get("transforms")):
+            if isinstance(step, dict) and isinstance(step.get("replace"), dict):
+                pairs = {str(k): str(v) for k, v in step["replace"].items() if k is not None and v is not None}
+                if pairs:
+                    yield str(variant.get("id")), pairs
+
+
+def apply_replace(text: str, pairs: Dict[str, str]) -> str:
+    """What wafmap's replace transform makes of text: one pass, longest match first, literal."""
+    pattern = "|".join(re.escape(old) for old in sorted(pairs, key=len, reverse=True))
+    return re.sub(pattern, lambda m: pairs[m.group(0)], text)
+
+
+def text_problems(text: str) -> Tuple[Set[str], Set[str]]:
+    """(errors, warnings) of the payload rules for one text: destructive content and real hosts."""
+    errors: Set[str] = set()
+    flat = re.sub(r"[+\t\r\n]", " ", SQL_COMMENT_RE.sub(" ", urllib.parse.unquote(text)))
+    for pattern, what in DESTRUCTIVE:
+        if pattern.search(text) or pattern.search(flat):
+            errors.add(what)
+    host_errors, warnings = host_findings(text)
+    return errors | host_errors, warnings
+
+
+def check_technique(path: str, plugin: dict, report: Report, attack_texts: Iterable[dict]) -> None:
+    """Technique plugins send what a blocked payload becomes. wafmap's validator (1.4.0+) checks the
+    transforms; the Hub adds sources, the minimum version, a variant limit, and the payload rules on
+    every text a replace adds, alone and inside every Hub payload it could change."""
+    if not plugin.get("references"):
+        report.error(path, "references are required for a technique plugin: documentation of the behaviour it "
+                           "relies on (a standard, a vendor's own documentation or a well-known public write-up)")
+    minimum = plugin.get("min_wafmap_version")
+    match = VERSION_RE.fullmatch(minimum) if isinstance(minimum, str) else None
+    if match and tuple(int(n) for n in match.groups()) < TECHNIQUE_MIN_WAFMAP:
+        report.error(path, "min_wafmap_version must be 1.4.0 or later: older wafmap versions can't use techniques")
+    if "applies_to" not in plugin:
+        report.error(path, "applies_to is required: any, or the categories, tags or placements it is meant for")
+    variants = plugin.get("variants")
+    if not isinstance(variants, list) or not variants:
+        report.error(path, "variants must be a non-empty list")
+        return
+    if len(variants) > MAX_VARIANTS:
+        report.error(path, f"has {len(variants)} variants; the Hub allows at most {MAX_VARIANTS} per plugin")
+    attack_texts = [a for a in attack_texts if technique_applies(plugin.get("applies_to"), a)]
+    for vid, pairs in replacements(plugin):
+        for old, new in pairs.items():
+            if hidden_characters(old) or hidden_characters(new):
+                report.error(path, f"variant '{vid}' replaces or adds control or invisible characters")
+            errors, warnings = text_problems(new)
+            for message in sorted(errors):
+                report.error(path, f"variant '{vid}' adds text that {message}")
+            for message in ([] if errors else sorted(warnings)):
+                report.warning(path, f"variant '{vid}' {message}")
+        # What the replacement makes of each Hub payload: only problems the payload didn't have before.
+        found: Set[str] = set()
+        for attack in attack_texts:
+            changed = apply_replace(attack["text"], pairs)
+            if changed == attack["text"]:
+                continue
+            new_errors = text_problems(changed)[0] - text_problems(attack["text"])[0]
+            for message in sorted(new_errors - found):
+                found.add(message)
+                report.error(path, f"variant '{vid}' turns payload '{attack['label']}' into one that {message}")
 
 
 def check_vendor(path: str, plugin: dict, report: Report) -> None:
@@ -518,9 +622,37 @@ def check_vendor(path: str, plugin: dict, report: Report) -> None:
                                "characters")
 
 
+def hub_payload_texts(root: Path) -> List[dict]:
+    """Every payload text in the Hub's attack plugins, with the plugin's name and tags (what a
+    technique's applies_to is matched against)."""
+    texts = []
+    for rel in plugin_files(root):
+        if len(rel.parts) != 3 or rel.suffix != ".yaml" or linked(root, rel):
+            continue
+        plugin, _ = load(root, rel)
+        if isinstance(plugin, dict) and kind_of(plugin) == "attack":
+            tags = {str(t) for t in as_list(plugin.get("tags"))}
+            texts += [{"label": f"{rel.stem}/{pid}", "text": text, "name": str(plugin.get("name", "")), "tags": tags}
+                      for pid, text in payload_texts(plugin)]
+    return texts
+
+
+def technique_applies(applies_to, attack: dict) -> bool:
+    """Whether a technique's applies_to takes in this attack plugin, as wafmap matches it. Only a
+    placement filter (sent_in) can't be decided here, so it counts as applying."""
+    if not isinstance(applies_to, dict):
+        return True  # any, or malformed (the validator reports that)
+    categories, tags = as_list(applies_to.get("categories")), as_list(applies_to.get("tags"))
+    if not categories and not tags:
+        return True
+    key = lambda text: re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", str(text)).casefold())  # noqa: E731
+    return key(attack["name"]) in {key(c) for c in categories} or bool(attack["tags"] & {str(t) for t in tags})
+
+
 def check_all(root: Path, report: Report, names_in_wafmap: Dict[str, str]) -> None:
     seen_names: Dict[str, str] = {}
     per_author: Dict[str, int] = {}
+    attack_texts = hub_payload_texts(root)
     for rel in plugin_files(root):
         path = rel.as_posix()
         parts = rel.parts
@@ -547,7 +679,7 @@ def check_all(root: Path, report: Report, names_in_wafmap: Dict[str, str]) -> No
             report.error(path, problem)
         if plugin is None:
             continue  # unreadable files are reported by `wafmap plugins validate`
-        check_plugin(rel, plugin, report)
+        check_plugin(rel, plugin, report, attack_texts)
         per_author[parts[1]] = per_author.get(parts[1], 0) + 1
         if parts[1] != OFFICIAL and per_author[parts[1]] == MAX_PLUGINS_PER_AUTHOR + 1:
             report.error(path, f"plugins/{parts[1]}/ has more than {MAX_PLUGINS_PER_AUTHOR} plugins; open an issue "
@@ -571,9 +703,18 @@ def run_validator(root: Path, report: Report) -> None:
     # -I: ignore the working directory and PYTHON* variables, so nothing in the pull request's
     # tree can be imported in place of wafmap. The folder is passed as an absolute path from a
     # neutral working directory; paths in the output are made relative again below.
-    target = str((root / PLUGINS).resolve())
+    targets = [str((root / PLUGINS).resolve())]
+    if not validator_knows_techniques():
+        # The pinned wafmap predates technique plugins and would call them an unknown kind. Until the
+        # pin reaches 1.4.0, technique files get the Hub's own rules only (check_technique).
+        files = plugin_files(root)
+        skipped = [rel for rel in files if is_technique_file(root, rel)]
+        if skipped:
+            targets = [str((root / rel).resolve()) for rel in files if rel not in skipped]
+            print(f"note     {len(skipped)} technique plugin(s) not passed to this wafmap's validator "
+                  "(it predates them); the Hub's own technique rules still apply")
     with tempfile.TemporaryDirectory() as neutral:
-        result = subprocess.run([sys.executable, "-I", "-m", "wafmap.cli", "plugins", "validate", "--strict", target],
+        result = subprocess.run([sys.executable, "-I", "-m", "wafmap.cli", "plugins", "validate", "--strict", *targets],
                                 cwd=neutral, capture_output=True, text=True, env={**os.environ, "NO_COLOR": "1"})
     prefix = str(root.resolve()) + os.sep
     current = PLUGINS

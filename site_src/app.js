@@ -214,7 +214,7 @@
   var q = params.get("q");
   if (q) { search.value = q.slice(0, 100); state.q = search.value; }
   var kind = params.get("kind");
-  if (kind === "attack" || kind === "vendor") state.kind = kind;
+  if (kind === "attack" || kind === "vendor" || kind === "technique") state.kind = kind;
   var sort = params.get("sort");
   if (["group", "new", "name", "payloads"].indexOf(sort) !== -1) { state.sort = sort; sortBox.value = sort; }
   render();

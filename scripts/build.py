@@ -4,12 +4,14 @@ Build hub.wafmap.com: a static catalogue of the Hub's plugins.
     python scripts/build.py                 # writes site/
     python scripts/build.py --root DIR --out DIR
 
-Writes, for every plugin in plugins/<author>/<id>.yaml (attack categories and vendor detection):
+Writes, for every plugin in plugins/<author>/<id>.yaml (attack categories, vendor detection and,
+from wafmap 1.4.0, evasion techniques):
   site/plugins/<author>/<id>.html   its page
-  site/plugins/<author>/<id>.yaml   the file itself, to download
+  site/plugins/<author>/<id>.yaml   the file itself, to download (techniques: site/techniques/<author>/<id>.yaml)
 plus site/index.html (the catalogue: every plugin, grouped by attack family and vendor type, with
 filters and sorting in app.js), site/vendors.html (the same catalogue opened on vendors),
-site/index.json (the machine-readable index, which scripts/sign.py signs),
+site/index.json (the machine-readable index, which scripts/sign.py signs: attack and vendor plugins in
+`plugins`, technique plugins in a separate `techniques` list that wafmap 1.2 and 1.3 ignore),
 the 404 page, sitemap, security headers, styles, script and brand icons.
 
 Everything taken from a plugin is HTML-escaped; only https:// references become links.
@@ -72,6 +74,12 @@ FAMILY_OF = {name: family for family, names in {
     "server-side": ["SSRF", "XXE", "REMOTE_FILE_INCLUDE", "PATH_TRAVERSAL", "OTHER_APP_ATTACK", "PREDICTABLE_RESOURCE"],
     "evasion": ["DETECTION_EVASION", "NON_BROWSER_CLIENT", "VULNERABILITY_SCAN", "TROJAN_BACKDOOR_SPYWARE"],
 }.items() for name in names}
+# Technique plugins (wafmap 1.4.0, `signatures --evasion`), grouped by how they reshape a payload.
+TECHNIQUE_FAMILIES = {
+    "encoding": ("Encodings", "The same payload written with other character encodings."),
+    "syntax": ("Syntax", "The same payload rewritten in syntax the target reads the same way."),
+    "request": ("Request shape", "The same payload sent in another part or shape of the request."),
+}
 CARDS_PER_GROUP = 6  # app.js shows this many per group until "Show all"; without JavaScript every card shows
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -109,11 +117,15 @@ def read_plugins(root: Path) -> List[dict]:
         if not isinstance(data, dict):
             print(f"skipped {path.relative_to(root)}: not a plugin", file=sys.stderr)
             continue
-        kind = "attack" if isinstance(data.get("payloads"), list) else "detection"
-        if kind == "detection" and "payloads" in data:
-            print(f"skipped {path.relative_to(root)}: payloads isn't a list", file=sys.stderr)
+        if "payloads" in data:
+            kind = "attack"
+        else:
+            kind = "technique" if "variants" in data else "detection"
+        if (kind == "attack" and not isinstance(data.get("payloads"), list)) or \
+                (kind == "technique" and not isinstance(data.get("variants"), list)):
+            print(f"skipped {path.relative_to(root)}: payloads or variants isn't a list", file=sys.stderr)
             continue
-        name_rule = NAME_RE if kind == "attack" else VENDOR_NAME_RE
+        name_rule = VENDOR_NAME_RE if kind == "detection" else NAME_RE
         if not isinstance(data.get("name"), str) or not name_rule.fullmatch(data["name"]):
             # An attack name goes into commands people copy into a shell: never publish an unsafe one.
             print(f"skipped {path.relative_to(root)}: unsafe name", file=sys.stderr)
@@ -127,6 +139,26 @@ def read_plugins(root: Path) -> List[dict]:
     return found
 
 
+def served_path(plugin: dict) -> str:
+    """Where the file is downloaded from: technique plugins under techniques/, the rest under plugins/."""
+    folder = "techniques" if plugin["kind"] == "technique" else "plugins"
+    return f"{folder}/{plugin['author']}/{plugin['id']}.yaml"
+
+
+def applies_text(applies_to) -> str:
+    """A technique's applies_to in a few words."""
+    if not isinstance(applies_to, dict):
+        return "every blocked payload"
+    parts = []
+    if applies_to.get("categories"):
+        parts.append(", ".join(text_list(applies_to["categories"])))
+    if applies_to.get("tags"):
+        parts.append("tagged " + ", ".join(text_list(applies_to["tags"])))
+    if applies_to.get("sent_in"):
+        parts.append("sent in " + ", ".join(text_list(applies_to["sent_in"])))
+    return "; ".join(parts) or "every blocked payload"
+
+
 def summary(plugin: dict) -> dict:
     """The plugin's entry in index.json."""
     data, author, plugin_id = plugin["data"], plugin["author"], plugin["id"]
@@ -134,7 +166,13 @@ def summary(plugin: dict) -> dict:
     request = data.get("request") if isinstance(data.get("request"), dict) else {}
     kind = plugin["kind"]
     vendor_type = str(data.get("type", "other")).lower() if kind == "detection" else ""
-    return {
+    technique = {}
+    if kind == "technique":
+        family = data.get("family")
+        technique = {"family": family if family in TECHNIQUE_FAMILIES else "",
+                     "variants": sum(1 for v in data.get("variants") or [] if isinstance(v, dict)),
+                     "applies_to": applies_text(data.get("applies_to"))}
+    entry = {
         "id": plugin_id,
         "author": author,
         "kind": kind,
@@ -152,15 +190,17 @@ def summary(plugin: dict) -> dict:
         "schema_version": str(data.get("schema_version", "")),
         "payloads": len(payloads),
         "sent_as": sent_as(request) if kind == "attack" else "",
-        "path": plugin["path"],
+        "path": served_path(plugin),
         "page": f"{SITE_URL}/plugins/{author}/{plugin_id}",
-        "download": f"{SITE_URL}/plugins/{author}/{plugin_id}.yaml",
+        "download": f"{SITE_URL}/{served_path(plugin)}",
         "source": f"{REPO}/blob/main/{plugin['path']}",
         "sha256": hashlib.sha256(plugin["raw"]).hexdigest(),
         # Trust label read by `wafmap plugins update`: the maintainer's own folder is official,
         # every other folder community. sequence and generated are added by scripts/sign.py.
         "channel": "official" if author == "wafmap" else "community",
     }
+    entry.update(technique)
+    return entry
 
 
 def signal_counts(data: dict) -> Dict[str, int]:
@@ -241,6 +281,9 @@ def family_of(plugin: dict) -> str:
     if plugin["kind"] == "detection":
         vendor_type = str(data.get("type", "other")).lower()
         return vendor_type if vendor_type in VENDOR_TYPES else "other"
+    if plugin["kind"] == "technique":
+        family = data.get("family")
+        return family if family in TECHNIQUE_FAMILIES else "syntax"
     family = data.get("family")
     if isinstance(family, str) and family in FAMILIES:
         return family
@@ -278,6 +321,7 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
     opened on vendors (without JavaScript it shows only them)."""
     attacks = [entry for entry in entries if entry["kind"] == "attack"]
     vendors = [entry for entry in entries if entry["kind"] == "detection"]
+    techniques = [entry for entry in entries if entry["kind"] == "technique"]
     group_of = lambda entry: extras[entry["path"]]["group"]  # noqa: E731
 
     def group_section(key: str, label: str, blurb: str, items: List[dict]) -> str:
@@ -298,6 +342,9 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
     attack_groups = "\n".join(
         group_section(key, label, blurb, [x for x in attacks if group_of(x) == key])
         for key, (label, blurb) in FAMILIES.items() if any(group_of(x) == key for x in attacks))
+    technique_groups = "\n".join(
+        group_section(key, label, blurb, [x for x in techniques if group_of(x) == key])
+        for key, (label, blurb) in TECHNIQUE_FAMILIES.items() if any(group_of(x) == key for x in techniques))
     vendor_groups = "\n".join(
         group_section(key, label, VENDOR_BLURBS[key], [x for x in vendors if group_of(x) == key])
         for key, label in VENDOR_TYPES.items() if any(group_of(x) == key for x in vendors))
@@ -317,24 +364,39 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
         latest = sorted((x for x in entries if extras[x["path"]]["added"] and day(extras[x["path"]]["added"]) == last),
                         key=lambda x: x["name"].lower())
         names = ", ".join(f'<a href="/plugins/{e(x["author"])}/{e(x["id"])}">'
-                          f'{breakable(x["name"]) if x["kind"] == "attack" else e(x["name"])}</a>' for x in latest[:3])
+                          f'{e(x["name"]) if x["kind"] == "detection" else breakable(x["name"])}</a>' for x in latest[:3])
         more = f" and {len(latest) - 3} more" if len(latest) > 3 else ""
         banner = (f'<p class="banner"><span class="pill">New</span><span class="banner-text">Added {e(last)}: '
                   f'{names}{more}.</span><a class="btn-ghost" href="/?sort=new" data-newest>See the newest</a></p>')
     vendor_only = kind == "vendor"
-    tabs = [("all", "/", "All", len(entries)), ("attack", "/?kind=attack", "Attack categories", len(attacks)),
-            ("vendor", "/vendors", "Vendors", len(vendors))]
+    technique_fieldset = technique_section = ""
+    if techniques:
+        technique_fieldset = f"""    <fieldset data-kind="technique">
+      <legend>Technique families</legend>
+{checks([(k, v[0]) for k, v in TECHNIQUE_FAMILIES.items()], techniques)}
+    </fieldset>
+"""
+        technique_section = f"""    <section class="kind" data-kind="technique" aria-labelledby="kind-technique"{" hidden" if vendor_only else ""}>
+      <h2 id="kind-technique">Techniques</h2>
+      <p class="kind-blurb">What <code>wafmap signatures --evasion</code> does to payloads the WAF blocks: encoded and reshaped versions, to see whether it still holds them. wafmap 1.4.0 and later.</p>
+{technique_groups}
+    </section>"""
+    tabs = [("all", "/", "All", len(entries)), ("attack", "/?kind=attack", "Attack categories", len(attacks))]
+    if techniques:
+        tabs.append(("technique", "/?kind=technique", "Techniques", len(techniques)))
+    tabs.append(("vendor", "/vendors", "Vendors", len(vendors)))
     tab_links = "\n".join(
         f'          <a href="{href}" data-kind="{key}"{" aria-current=\"page\"" if key == kind else ""}>{label} '
         f'<span class="n" data-tab-count>{count}</span></a>' for key, href, label, count in tabs)
     body = f"""<section class="hero">
   <div class="hero-text">
     <h1>Plugins for wafmap</h1>
-    <p class="lead">Attack categories test which requests a site's WAF blocks. Vendor plugins identify the CDN, WAF and bot protection in front of it. Every plugin is data only, reviewed, and cites its sources.</p>
+    <p class="lead">Attack categories test which requests a site's WAF blocks{', and techniques whether it still blocks them encoded or reshaped' if techniques else ''}. Vendor plugins identify the CDN, WAF and bot protection in front of it. Every plugin is data only, reviewed, and cites its sources.</p>
   </div>
   <dl class="stats">
     <div><dt>plugins</dt><dd>{len(entries)}</dd></div>
     <div><dt>attack categories</dt><dd>{len(attacks)}</dd></div>
+    {f'<div><dt>techniques</dt><dd>{len(techniques)}</dd></div>' if techniques else ''}
     <div><dt>vendors</dt><dd>{len(vendors)}</dd></div>
   </dl>
 </section>
@@ -345,7 +407,7 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
       <legend>Attack families</legend>
 {checks([(k, v[0]) for k, v in FAMILIES.items()], attacks)}
     </fieldset>
-    <fieldset data-kind="vendor">
+{technique_fieldset}    <fieldset data-kind="vendor">
       <legend>Vendor types</legend>
 {checks(list(VENDOR_TYPES.items()), vendors)}
     </fieldset>
@@ -387,6 +449,7 @@ def catalogue_page(entries: List[dict], extras: Dict[str, dict], kind: str = "al
       <p class="kind-blurb">What <code>wafmap signatures</code> sends, grouped by the weakness each category tests.</p>
 {attack_groups}
     </section>
+{technique_section}
     <section class="kind" data-kind="vendor" aria-labelledby="kind-vendor">
       <h2 id="kind-vendor">Vendors</h2>
       <p class="kind-blurb">What <code>wafmap discover</code> recognises, grouped by what the vendor does. They send nothing to the site.</p>
@@ -487,22 +550,26 @@ def vendor_page(plugin: dict, entry: dict) -> str:
 def card(entry: dict, extra: dict) -> str:
     tags = "".join(f'<li>{e(tag)}</li>' for tag in entry["tags"])
     attack = entry["kind"] == "attack"
+    technique = entry["kind"] == "technique"
     group = extra["group"]
-    badge = FAMILIES[group][0] if attack else VENDOR_TYPES.get(group, "Other infrastructure")
+    badge = (FAMILIES[group][0] if attack else TECHNIQUE_FAMILIES[group][0] if technique
+             else VENDOR_TYPES.get(group, "Other infrastructure"))
     cwe = re.search(r"CWE-[0-9]{1,6}", entry["cwe"])
     search = " ".join([entry["name"], entry["id"], entry["author"], entry["description"], entry["cwe"], badge,
                        *entry["tags"], *entry["cve"]]).lower()
     meta = [] if entry["version"] == "1.0.0" else [f"v{e(entry['version'])}"]
     if attack:
         meta.append(f"{e(entry['payloads'])} payload{'s' if entry['payloads'] != 1 else ''}")
+    if technique:
+        meta.append(f"{e(entry['variants'])} variant{'s' if entry['variants'] != 1 else ''}")
     if cwe:
         meta.append(e(cwe.group(0)))
     if entry["channel"] != "official":
         meta.append(f"{CHANNEL_LABELS[entry['channel']]}, by {e(entry['author'])}")
     added = (f'<span class="added" hidden>Added {e(day(extra["added"]))}</span>' if extra["added"] else "")
-    return f"""        <li class="card" data-kind="{'attack' if attack else 'vendor'}" data-group="{e(group)}" data-source="{e(entry['channel'])}" data-added="{extra['added']}" data-payloads="{e(entry['payloads'])}" data-name="{e(entry['name'].lower())}" data-search="{e(search)}">
+    return f"""        <li class="card" data-kind="{'attack' if attack else 'technique' if technique else 'vendor'}" data-group="{e(group)}" data-source="{e(entry['channel'])}" data-added="{extra['added']}" data-payloads="{e(entry['variants'] if technique else entry['payloads'])}" data-name="{e(entry['name'].lower())}" data-search="{e(search)}">
           <a href="/plugins/{e(entry['author'])}/{e(entry['id'])}">
-            <span class="card-name{'' if attack else ' vendor'}">{breakable(entry['name']) if attack else e(entry['name'])}</span>
+            <span class="card-name{' vendor' if entry['kind'] == 'detection' else ''}">{e(entry['name']) if entry['kind'] == 'detection' else breakable(entry['name'])}</span>
             <span class="badge">{e(badge)}</span>
             <span class="card-desc">{e(entry['description'])}</span>
             <span class="card-meta">{"".join(f"<span>{m}</span>" for m in meta)}{added}</span>
@@ -584,6 +651,84 @@ def plugin_page(plugin: dict, entry: dict) -> str:
                 f"{SITE_URL}/plugins/{author}/{plugin_id}", body, 2)
 
 
+def transform_text(step) -> str:
+    """One transform as YAML would write it: case: alternate, replace {" ": "/**/"}."""
+    if not isinstance(step, dict) or len(step) != 1:
+        return str(step)
+    name, params = next(iter(step.items()))
+    if params is None or params == {}:
+        return str(name)
+    return f"{name}: {json.dumps(params, ensure_ascii=False) if isinstance(params, (dict, list)) else params}"
+
+
+def technique_page(plugin: dict, entry: dict) -> str:
+    data = plugin["data"]
+    author, plugin_id = entry["author"], entry["id"]
+    folder = "hub-techniques"
+    download = f"curl -fsSLo {shlex.quote(f'{folder}/{plugin_id}.yaml')} {shlex.quote(entry['download'])}"
+    run = (f"wafmap signatures https://your-test-site.example --plugins {folder} --evasion "
+           f"--techniques {shlex.quote(plugin_id)}")
+    rows = []
+    for variant in data.get("variants") or []:
+        if not isinstance(variant, dict):
+            continue
+        steps = variant.get("transforms") if isinstance(variant.get("transforms"), list) else []
+        shown = "\n".join(transform_text(step) for step in steps)
+        rows.append(f"""      <tr>
+        <td><code>{e(variant.get('id'))}</code></td>
+        <td><pre><code>{e(shown)}</code></pre></td>
+        <td>{e(variant.get('description'))}</td>
+      </tr>""")
+    references = "".join(
+        f'<li><a href="{e(ref)}" rel="nofollow ugc noopener noreferrer">{e(ref)}</a></li>' for ref in entry["references"])
+    family = TECHNIQUE_FAMILIES.get(entry.get("family"), ("", ""))[0]
+    facts = [("Family", family), ("Applies to", entry["applies_to"]), ("Version", entry["version"]),
+             ("Author", f'<a href="https://github.com/{e(author)}">{e(author)}</a>'),
+             ("Channel", CHANNEL_LABELS[entry["channel"]] + (" (maintained by wafmap)" if entry["channel"] == "official"
+                                                            else " (reviewed, not maintained by wafmap)")),
+             ("License", entry["license"]), ("Variants", entry["variants"]),
+             ("Needs wafmap", f"{entry['min_wafmap_version']} or later" if entry["min_wafmap_version"] else ""),
+             ("Tags", ", ".join(entry["tags"])),
+             ("SHA-256", f'<code class="hash">{e(entry["sha256"])}</code>')]
+    raw_facts = {"Author", "SHA-256"}
+    fact_rows = "".join(f"<dt>{name}</dt><dd>{value if name in raw_facts else e(value)}</dd>"
+                        for name, value in facts if value not in ("", None))
+    body = f"""<nav class="crumbs" aria-label="Breadcrumb"><a href="/?kind=technique">Techniques</a> / {e(author)} / {e(plugin_id)}</nav>
+<article class="plugin">
+  <header>
+    <h1>{breakable(entry['name'])}</h1>
+    <p class="lead">{e(entry['description'])}</p>
+  </header>
+  <div class="columns">
+    <div class="main-col">
+      <section aria-labelledby="use-heading">
+        <h2 id="use-heading">Use it</h2>
+        <p>A technique reshapes payloads the WAF already blocked, then reports whether it still holds them. Official techniques arrive with <code>wafmap plugins update</code>; to use this one from a folder of your own, against a site you are authorised to test:</p>
+        <div class="command" data-copy><pre><code>mkdir -p {folder}
+{e(download)}
+{e(run)}</code></pre></div>
+        <p class="links"><a href="/{e(entry['path'])}">Download the YAML</a> · <a href="{e(entry['source'])}">View the source and history on GitHub</a></p>
+      </section>
+      <section aria-labelledby="variants-heading">
+        <h2 id="variants-heading">Variants</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th scope="col">ID</th><th scope="col">Transforms</th><th scope="col">What it does</th></tr></thead>
+          <tbody>
+{chr(10).join(rows)}
+          </tbody>
+        </table></div>
+      </section>
+    </div>
+    <aside class="side-col" aria-label="About this plugin">
+      <dl class="facts">{fact_rows}</dl>
+      {f'<h2 class="small">Sources</h2><ul class="refs">{references}</ul>' if references else ''}
+    </aside>
+  </div>
+</article>"""
+    description = entry["description"] or f"{entry['name']}: a wafmap evasion technique."
+    return page(f"{entry['name']} · wafmap Hub", description, f"{SITE_URL}/plugins/{author}/{plugin_id}", body, 2)
+
+
 def not_found_page() -> str:
     body = """<section class="intro">
   <h1>Page not found</h1>
@@ -609,7 +754,8 @@ def build(root: Path, out: Path) -> List[dict]:
     entries = [summary(plugin) for plugin in plugins]
     times = added_times(root)
     # Catalogue-only facts, kept out of index.json so the signed index doesn't change with the page.
-    extras = {plugin["path"]: {"group": family_of(plugin), "added": times.get(plugin["path"], 0)} for plugin in plugins}
+    extras = {entry["path"]: {"group": family_of(plugin), "added": times.get(plugin["path"], 0)}
+              for plugin, entry in zip(plugins, entries)}
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -622,14 +768,20 @@ def build(root: Path, out: Path) -> List[dict]:
     for plugin, entry in zip(plugins, entries):
         folder = out / "plugins" / entry["author"]
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{entry['id']}.yaml").write_bytes(plugin["raw"])
-        write(folder / f"{entry['id']}.html",
-              plugin_page(plugin, entry) if entry["kind"] == "attack" else vendor_page(plugin, entry))
+        download = out / entry["path"]
+        download.parent.mkdir(parents=True, exist_ok=True)
+        download.write_bytes(plugin["raw"])
+        pages = {"attack": plugin_page, "detection": vendor_page, "technique": technique_page}
+        write(folder / f"{entry['id']}.html", pages[entry["kind"]](plugin, entry))
     write(out / "index.html", catalogue_page(entries, extras))
     write(out / "vendors.html", catalogue_page(entries, extras, kind="vendor"))
     write(out / "404.html", not_found_page())
     write(out / "sitemap.xml", sitemap(entries))
-    index = {"schema": INDEX_SCHEMA, "hub": SITE_URL, "repository": REPO, "count": len(entries), "plugins": entries}
+    listed = [entry for entry in entries if entry["kind"] != "technique"]
+    # Technique plugins get their own list: wafmap 1.2 and 1.3 refuse the whole index if `plugins` holds a
+    # kind they don't know, and ignore keys they don't read. One signature and sequence cover both lists.
+    index = {"schema": INDEX_SCHEMA, "hub": SITE_URL, "repository": REPO, "count": len(listed), "plugins": listed,
+             "techniques": [entry for entry in entries if entry["kind"] == "technique"]}
     body = json.dumps(index, indent=2, ensure_ascii=False) + "\n"
     if len(entries) > MAX_INDEX_PLUGINS or len(body.encode("utf-8")) > MAX_INDEX_BYTES:
         raise SystemExit(f"index.json would hold {len(entries)} plugins in {len(body.encode('utf-8'))} bytes; the "

@@ -9,6 +9,9 @@
 /plugins/*.yaml
   Content-Type: text/plain; charset=utf-8
 
+/techniques/*.yaml
+  Content-Type: text/plain; charset=utf-8
+
 /index.json
   Access-Control-Allow-Origin: *
 

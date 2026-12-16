@@ -1,9 +1,10 @@
 # Contributing a plugin
 
-Thanks for adding to the Hub. A plugin here is a YAML file of one of two kinds, both documented in the wafmap README:
+Thanks for adding to the Hub. A plugin here is a YAML file of one of three kinds:
 
 - **An attack plugin:** a category of test strings that `wafmap signatures` sends ([format](https://github.com/wafmap/wafmap#attack-plugin)).
 - **A vendor plugin:** the signals `wafmap discover` uses to recognise a CDN, WAF, bot-protection or other infrastructure vendor: response headers, cookies, DNS names, IP ranges and block pages ([format](https://github.com/wafmap/wafmap#detection-plugin)). See [vendor plugins](#vendor-plugins) below.
+- **A technique plugin** (wafmap 1.4.0 and later): ways `wafmap signatures --evasion` reshapes payloads the WAF already blocked, such as another encoding or a different request body, to see whether it still blocks them. See [technique plugins](#technique-plugins) below.
 
 Every plugin wafmap ships comes from this Hub: the maintainer's own are in `plugins/wafmap/`.
 
@@ -110,6 +111,50 @@ Checked by the reviewer:
 - **Block-page text is specific to the vendor,** not words an ordinary error page could show.
 
 Vendor plugins send nothing to the site, so the payload rules don't apply to them.
+
+## Technique plugins
+
+A technique plugin uses the same metadata as above, with `min_wafmap_version: "1.4.0"` or later, then `variants` instead of payloads. Each variant is a short list of transforms wafmap applies to a payload the WAF blocked in its plain form; the result is reported as held (still blocked) or got through:
+
+```yaml
+schema_version: "1"
+id: sql-inline-comments
+version: "1.0.0"
+author: your-handle
+license: Apache-2.0
+min_wafmap_version: "1.4.0"
+references:
+  - "https://dev.mysql.com/doc/refman/8.4/en/comments.html"
+name: SQL_INLINE_COMMENTS
+description: Writes the spaces in a SQL injection as empty comments, which databases read as whitespace.
+family: syntax                      # encoding, syntax or request
+applies_to:
+  categories: [SQL_Injection]       # or tags, or sent_in (query, form, json, multipart, cookie, header, path); or: any
+variants:
+  - id: comment_spaces
+    description: Every space becomes /**/
+    transforms:
+      - replace: {" ": "/**/"}
+```
+
+The transforms are wafmap's own, so a technique holds data only:
+
+- **Text changes**, first: `case` (upper, lower, alternate, scrambled), `replace` (literal text, at most 20 pairs) and `html_entities` (decimal or hex).
+- **One encoding** at most, after them: `percent_encode`, `double_percent_encode` or `percent_u`.
+- **Request changes:** `placement` (query, form, json, multipart), `duplicate_param`, `content_type` (from a fixed list) and `pad_body` (1 KB to 1 MB of harmless padding before the payload).
+
+wafmap only uses a variant where it fits: a payload sent in a header gets text changes only, for example. `wafmap plugins validate` (1.4.0 or later) checks the transforms and says which ones don't fit.
+
+Checked automatically, on top of the rules for every plugin:
+
+- `family`, `applies_to` and `references` are required; at most 20 variants per plugin.
+- Text a `replace` adds gets the payload rules: no real host, nothing destructive. It is checked alone, and inside every Hub payload of the categories the technique applies to, so two harmless halves can't join into a harmful payload.
+
+Checked by the reviewer:
+
+- **The behaviour it relies on is documented,** in a standard, the vendor's own documentation or a well-known public write-up, linked in `references`.
+- **A technique aimed at one vendor's product** is published only when that vendor documents the behaviour, when it is already widely public, or when it was reported to the vendor and fixed (or 90 days have passed since the report). Report a new one to the vendor first, not here.
+- **Variants keep the payload's meaning.** A reshaped payload the target can't read the same way tests nothing: entities apply to HTML attacks, not SQL, for example.
 
 ## 3. Sign off your commits
 

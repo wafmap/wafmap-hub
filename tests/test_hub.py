@@ -489,7 +489,12 @@ def test_build_writes_index_pages_and_downloads(tmp_path):
     entries = build.build(ROOT, tmp_path / "site")
     site = tmp_path / "site"
     index = json.loads((site / "index.json").read_text(encoding="utf-8"))
-    assert index["schema"] == 1 and index["count"] == len(entries) >= 3
+    assert index["schema"] == 1 and index["count"] == len(index["plugins"]) >= 3
+    assert len(index["plugins"]) + len(index["techniques"]) == len(entries)
+    for entry in index["techniques"]:
+        assert entry["kind"] == "technique" and entry["path"] == f"techniques/{entry['author']}/{entry['id']}.yaml"
+        assert (site / entry["path"]).read_bytes() == (ROOT / "plugins" / entry["author"] / f"{entry['id']}.yaml").read_bytes()
+        assert (site / "plugins" / entry["author"] / f"{entry['id']}.html").is_file()
     for entry in index["plugins"]:
         assert (site / "plugins" / entry["author"] / f"{entry['id']}.html").is_file()
         raw = (site / "plugins" / entry["author"] / f"{entry['id']}.yaml").read_bytes()
@@ -838,3 +843,154 @@ def test_catalogue_show_all_needs_more_than_two_hidden(tmp_path):
     files["plugins/alice/p8.yaml"] = plugin(id="p8", name="SQL_INJECTION_8", family="injection")
     build.build(repo(tmp_path / "b", files), tmp_path / "nine")
     assert "Show all 9 Injection" in (tmp_path / "nine" / "index.html").read_text(encoding="utf-8")
+
+
+# ---- Technique plugins (wafmap 1.4.0, signatures --evasion) ----
+
+TECHNIQUE = """schema_version: "1"
+id: {id}
+version: "1.0.0"
+author: {author}
+license: Apache-2.0
+references: ["https://owasp.org/x"]
+min_wafmap_version: "1.4.0"
+name: {name}
+description: A test technique.
+family: syntax
+applies_to:
+  categories: [HUB_SAMPLE]
+variants:
+  - id: one
+    description: Upper case
+    transforms:
+      - case: upper
+"""
+
+
+def technique(id="sample-technique", author="alice", name="HUB_TECHNIQUE", **replace):
+    text = TECHNIQUE.format(id=id, author=author, name=name)
+    for key, value in replace.items():
+        line = f"{key}: {value}" if value is not None else ""
+        text = re.sub(rf"(?m)^{key}:.*(\n  .*)*$", lambda _m: line, text)
+    return text
+
+
+def test_a_good_technique_passes_and_is_its_own_kind(tmp_path):
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(),
+                           "plugins/alice/sample-plugin.yaml": plugin(),
+                           # a technique may share a name with an attack category: separate name spaces
+                           "plugins/alice/same-name.yaml": technique(id="same-name", name="HUB_SAMPLE")})
+    assert run_check(root).errors == 0
+    assert check.kind_of({"variants": []}) == "technique" and check.kind_of({"payloads": [], "variants": []}) == "attack"
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"family": "encodings"}, "family is required for a technique plugin"),
+    ({"family": None}, "family is required for a technique plugin"),
+    ({"references": None}, "references are required for a technique plugin"),
+    ({"min_wafmap_version": '"1.3.0"'}, "1.4.0 or later"),
+    ({"applies_to": None}, "applies_to is required"),
+    ({"variants": "[" + ", ".join(f"{{id: v{i}, transforms: [{{case: upper}}]}}" for i in range(21)) + "]"},
+     "allows at most 20 per plugin"),
+    ({"name": "'bad name'"}, "2-64 letters"),
+])
+def test_technique_rules(tmp_path, capsys, change, message):
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(**change)})
+    assert run_check(root).errors >= 1
+    assert message in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pair, message", [
+    ('{"OR": "; DROP TABLE users; --"}', "drops a database object"),
+    ('{" ": " http://evil.com/ "}', "contacts the host 'evil.com'"),
+    ('{"x": "; rm -rf / "}', "deletes files"),
+    ('{"x": "a\\u202eb"}', "control or invisible characters"),
+])
+def test_replacement_text_gets_the_payload_rules(tmp_path, capsys, pair, message):
+    variants = f"\n  - id: bad\n    transforms:\n      - replace: {pair}"
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(variants=variants)})
+    assert run_check(root).errors >= 1
+    assert message in capsys.readouterr().out
+
+
+def test_replacements_are_checked_inside_the_payloads_they_change(tmp_path, capsys):
+    # Neither the payload nor the replacement is harmful alone; together they drop a table.
+    variants = "\n  - id: joins\n    transforms:\n      - replace: {\"'\": \"'; DROP\"}"
+    files = {"plugins/alice/sample-plugin.yaml": plugin(payload="' TABLE users --"),
+             "plugins/alice/sample-technique.yaml": technique(variants=variants)}
+    assert run_check(repo(tmp_path / "a", files)).errors == 1
+    assert "turns payload 'sample-plugin/one' into one that drops a database object" in capsys.readouterr().out
+    # The same technique for another category never touches that payload.
+    other = technique(variants=variants, applies_to="{categories: [SOMETHING_ELSE]}")
+    files["plugins/alice/sample-technique.yaml"] = other
+    assert run_check(repo(tmp_path / "b", files)).errors == 0
+
+
+def test_an_older_validator_never_sees_technique_files(tmp_path, monkeypatch, capsys):
+    seen = []
+    real_run = subprocess.run
+
+    def spy(args, **kwargs):
+        seen.extend(args)
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(check, "validator_knows_techniques", lambda: False)
+    monkeypatch.setattr(check.subprocess, "run", spy)
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(),
+                           "plugins/alice/sample-plugin.yaml": plugin()})
+    report = check.Report()
+    report.actions = False
+    check.run_validator(root, report)
+    assert not any("sample-technique" in str(a) for a in seen) and any("sample-plugin" in str(a) for a in seen)
+    assert "1 technique plugin(s) not passed" in capsys.readouterr().out
+
+
+def test_techniques_get_their_own_index_list_pages_and_downloads(tmp_path):
+    root = repo(tmp_path / "r", {"plugins/wafmap/sample-technique.yaml": technique(author="wafmap"),
+                                 "plugins/alice/sample-plugin.yaml": plugin()})
+    build.build(root, tmp_path / "site")
+    site = tmp_path / "site"
+    index = json.loads((site / "index.json").read_text(encoding="utf-8"))
+    assert [e["kind"] for e in index["plugins"]] == ["attack"] and index["count"] == 1
+    entry = index["techniques"][0]
+    assert entry["path"] == "techniques/wafmap/sample-technique.yaml" and entry["channel"] == "official"
+    assert entry["family"] == "syntax" and entry["variants"] == 1 and entry["applies_to"] == "HUB_SAMPLE"
+    assert entry["source"].endswith("/blob/main/plugins/wafmap/sample-technique.yaml")
+    assert (site / entry["path"]).is_file() and not (site / "plugins/wafmap/sample-technique.yaml").exists()
+    page = (site / "plugins/wafmap/sample-technique.html").read_text(encoding="utf-8")
+    assert "--evasion --techniques sample-technique" in page and 'href="/techniques/wafmap/sample-technique.yaml"' in page
+    catalogue = (site / "index.html").read_text(encoding="utf-8")
+    assert ("technique", "syntax", "official", "HUB_TECHNIQUE") in [
+        (k, g, s, n) for k, g, s, _, n in _catalogue_cards(catalogue)]
+    assert 'data-kind="technique"' in catalogue and "signatures --evasion" in catalogue
+
+
+def test_old_clients_still_read_an_index_with_techniques(tmp_path):
+    """Whatever wafmap is installed (CI pins the released one) reads the signed index and lists only
+    attack and vendor plugins: a `techniques` list never breaks `plugins update` for older versions."""
+    from wafmap import updates
+
+    root = repo(tmp_path / "r", {"plugins/wafmap/sample-technique.yaml": technique(author="wafmap"),
+                                 "plugins/alice/sample-plugin.yaml": plugin()})
+    build.build(root, tmp_path / "site")
+    sign.new_key(tmp_path / "k.pem", b"correct horse battery")
+    sign.sign(tmp_path / "site", sign.load_key(tmp_path / "k.pem", b"correct horse battery"))
+    parsed = updates.parse_index((tmp_path / "site" / "index.json").read_bytes())
+    assert [e.path for e in parsed.entries] == ["plugins/alice/sample-plugin.yaml"]
+
+
+def test_signing_checks_technique_files_too(tmp_path):
+    root = repo(tmp_path / "r", {"plugins/wafmap/sample-technique.yaml": technique(author="wafmap"),
+                                 "plugins/alice/sample-plugin.yaml": plugin()})
+    build.build(root, tmp_path / "site")
+    sign.new_key(tmp_path / "k.pem", b"correct horse battery")
+    key = sign.load_key(tmp_path / "k.pem", b"correct horse battery")
+    (tmp_path / "site/techniques/wafmap/sample-technique.yaml").write_text("edited\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="doesn't match the index"):
+        sign.sign(tmp_path / "site", key)
+    build.build(root, tmp_path / "site")
+    index = json.loads((tmp_path / "site" / "index.json").read_text(encoding="utf-8"))
+    index["techniques"][0]["kind"] = "attack"
+    (tmp_path / "site" / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    with pytest.raises(SystemExit, match="isn't a technique plugin"):
+        sign.sign(tmp_path / "site", key)

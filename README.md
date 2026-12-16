@@ -4,7 +4,7 @@ Every plugin for [wafmap](https://github.com/wafmap/wafmap), the tool that check
 
 Browse them at **[hub.wafmap.com](https://hub.wafmap.com)**.
 
-Each plugin is a YAML file of one of two kinds: an **attack plugin**, a category of test strings that `wafmap signatures` sends to a site so you can see which ones its WAF blocks, or a **vendor plugin**, the signals `wafmap discover` uses to recognise a CDN, WAF or bot-protection vendor. Plugins hold data only, never code.
+Each plugin is a YAML file of one of three kinds: an **attack plugin**, a category of test strings that `wafmap signatures` sends to a site so you can see which ones its WAF blocks; a **vendor plugin**, the signals `wafmap discover` uses to recognise a CDN, WAF or bot-protection vendor; or, from wafmap 1.4.0, a **technique plugin**, ways `wafmap signatures --evasion` reshapes payloads the WAF blocked (another encoding, another request body) to see whether it still blocks them. Plugins hold data only, never code.
 
 ## Use a plugin
 

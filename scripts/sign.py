@@ -80,10 +80,16 @@ def sign(site: Path, private: Ed25519PrivateKey, now: Optional[dt.datetime] = No
     index = json.loads(path.read_text(encoding="utf-8"))
     if index.get("schema") != 1 or not isinstance(index.get("plugins"), list):
         raise SystemExit(f"{path} is not a plugin index built by scripts/build.py")
-    for entry in index["plugins"]:
+    techniques = index.get("techniques", [])
+    if not isinstance(techniques, list):
+        raise SystemExit(f"{path}: techniques isn't a list; rebuild with scripts/build.py")
+    # Technique plugins (wafmap 1.4.0) are listed apart and served from techniques/: checked the same way.
+    for folder, entry in [("plugins", e) for e in index["plugins"]] + [("techniques", e) for e in techniques]:
         if entry.get("channel") not in ("official", "community") or not entry.get("sha256"):
             raise SystemExit(f"{path}: {entry.get('path')} has no channel or sha256; rebuild with scripts/build.py")
-        file = site / "plugins" / str(entry.get("author")) / f"{entry.get('id')}.yaml"
+        if folder == "techniques" and entry.get("kind") != "technique":
+            raise SystemExit(f"{path}: {entry.get('path')} is in the techniques list but isn't a technique plugin")
+        file = site / folder / str(entry.get("author")) / f"{entry.get('id')}.yaml"
         if not file.is_file() or file.is_symlink() or hashlib.sha256(file.read_bytes()).hexdigest() != entry["sha256"]:
             raise SystemExit(f"{file} doesn't match the index; rebuild site/ instead of editing it")
     index["sequence"] = max(int(now.timestamp()), previous_sequence + 1)
@@ -175,7 +181,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         commit = prepare_site(site)
     previous = 0 if args.offline else live_sequence()
     index = sign(site, private, previous_sequence=previous, commit=commit)
-    print(f"Signed {site / 'index.json'}: {len(index['plugins'])} plugins, sequence {index['sequence']}, "
+    print(f"Signed {site / 'index.json'}: {len(index['plugins'])} plugins, {len(index.get('techniques', []))} "
+          f"techniques, sequence {index['sequence']}, "
           f"generated {index['generated']}" + (f", commit {commit[:12]}" if commit else "") + ".")
     if commit:
         print("Now publish exactly this folder: npx wrangler deploy")
