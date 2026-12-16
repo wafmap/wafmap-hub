@@ -12,6 +12,7 @@ Uses only the standard library, PyYAML and wafmap (both from requirements.txt).
 """
 
 import argparse
+import html
 import ipaddress
 import os
 import re
@@ -91,6 +92,10 @@ TRANSFORMS = ("case", "replace", "html_entities", "percent_encode", "double_perc
 MAX_TRANSFORMS = 8
 MAX_REPLACE_PAIRS, MAX_REPLACE_FROM, MAX_REPLACE_TO = 20, 64, 256
 MIN_PAD, MAX_PAD = 1024, 1024 * 1024
+VALUE_TRANSFORMS = ("case", "replace", "html_entities")              # change the text, in order, first
+ENCODINGS = ("percent_encode", "double_percent_encode", "percent_u")  # then at most one encoding
+MAX_DECODE_ROUNDS = 10
+PERCENT_U_RE = re.compile(r"%u([0-9a-fA-F]{4})")
 CONTENT_TYPES = ("text/plain", "text/xml", "application/octet-stream", "application/x-www-form-urlencoded",
                  "application/x-www-form-urlencoded; charset=utf-8", "application/json",
                  "application/json; charset=utf-8")
@@ -564,21 +569,31 @@ def apply_replace(text: str, pairs: Dict[str, str]) -> str:
     return re.sub(pattern, lambda m: pairs[m.group(0)], text)
 
 
-def decodings(text: str) -> List[str]:
-    """The text and each percent-decoding of it, up to three layers (what a target may decode)."""
+def decode_once(text: str) -> str:
+    """One round of what a target may decode: %uXXXX, percent-encoding and HTML character references."""
+    text = PERCENT_U_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    return html.unescape(urllib.parse.unquote(text))
+
+
+def decodings(text: str) -> Optional[List[str]]:
+    """The text and every decoding of it until nothing changes; None if it is still changing after
+    MAX_DECODE_ROUNDS (too deeply encoded to check, so refused)."""
     out = [text]
-    for _ in range(3):
-        decoded = urllib.parse.unquote(out[-1])
+    for _ in range(MAX_DECODE_ROUNDS):
+        decoded = decode_once(out[-1])
         if decoded == out[-1]:
-            break
+            return out
         out.append(decoded)
-    return out
+    return None
 
 
 def text_problems(text: str) -> Tuple[Set[str], Set[str]]:
     """(errors, warnings) of the payload rules for one text: destructive content and real hosts."""
     errors: Set[str] = set()
-    for form in decodings(text):
+    forms = decodings(text)
+    if forms is None:
+        return {f"is encoded more than {MAX_DECODE_ROUNDS} times over, too deep to check"}, set()
+    for form in forms:
         flat = re.sub(r"[+\t\r\n]", " ", SQL_COMMENT_RE.sub(" ", form))
         for pattern, what in DESTRUCTIVE:
             if pattern.search(form) or pattern.search(flat):
@@ -617,6 +632,13 @@ def check_technique(path: str, plugin: dict, report: Report, attack_texts: Itera
             report.error(path, f"variant '{vid}' needs 1-{MAX_TRANSFORMS} transforms")
             continue
         broken = [problem for problem in map(transform_problem, steps) if problem]
+        names = [next(iter(step)) for step in steps]
+        encoded = [i for i, name in enumerate(names) if name in ENCODINGS]
+        if not broken and len(encoded) > 1:
+            broken = ["takes at most one encoding"]
+        if not broken and encoded and any(name in VALUE_TRANSFORMS for name in names[encoded[0]:]):
+            # wafmap applies text changes before the encoding; the Hub checks them in that order too.
+            broken = ["changes the text after encoding it: put case, replace and html_entities first"]
         if broken:
             report.error(path, f"variant '{vid}': {broken[0]}")
             continue

@@ -1023,6 +1023,8 @@ def test_double_encoded_replacement_text_is_decoded_first(tmp_path, capsys):
     ("{pad_body: {bytes: 10}}", "pad_body takes"),
     ("{content_type: text/html}", "content_type must be one of"),
     ("{replace: {}}", "replace takes"),
+    ("{percent_encode: {}}\n      - {replace: {\"%27\": \"x\"}}", "changes the text after encoding it"),
+    ("{percent_encode: {}}\n      - {percent_u: null}", "at most one encoding"),
 ])
 def test_the_hub_holds_transforms_to_wafmaps_rules(tmp_path, capsys, step, message):
     variants = f"\n  - id: bad\n    transforms:\n      - {step}"
@@ -1043,3 +1045,19 @@ def test_community_techniques_wait_for_a_validator_that_knows_them(tmp_path, mon
     out = capsys.readouterr().out
     assert report.errors == 1 and "plugins/alice/sample-technique.yaml: community technique plugins" in out
     assert "official-technique.yaml: community" not in out
+
+
+@pytest.mark.parametrize("hidden", [
+    "%u0064rop table users",                      # %u
+    "&#100;rop table users",                      # an HTML character reference
+    "%25252525" + "64rop table users",            # percent-encoded four times over
+])
+def test_replacement_text_is_decoded_every_way_a_target_might(tmp_path, capsys, hidden):
+    variants = f"\n  - id: hidden\n    transforms:\n      - replace: {{\"x\": \"{hidden}\"}}"
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(variants=variants)})
+    assert run_check(root).errors >= 1
+    assert "drops a database object" in capsys.readouterr().out
+
+
+def test_text_encoded_too_deeply_to_check_is_refused():
+    assert check.text_problems("%" + "25" * 12 + "41")[0] == {"is encoded more than 10 times over, too deep to check"}
