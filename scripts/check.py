@@ -84,6 +84,16 @@ FAMILIES = ("injection", "client-side", "server-side", "evasion", "other")  # as
 TECHNIQUE_FAMILIES = ("encoding", "syntax", "request")
 TECHNIQUE_MIN_WAFMAP = (1, 4, 0)
 MAX_VARIANTS = 20
+# The Hub's own copy of wafmap 1.4.0's transform rules (wafmap/evasion_transforms.py), so a technique
+# is held to them even while the Hub's checks still run an older wafmap that can't validate it.
+TRANSFORMS = ("case", "replace", "html_entities", "percent_encode", "double_percent_encode", "percent_u",
+              "placement", "duplicate_param", "content_type", "pad_body")
+MAX_TRANSFORMS = 8
+MAX_REPLACE_PAIRS, MAX_REPLACE_FROM, MAX_REPLACE_TO = 20, 64, 256
+MIN_PAD, MAX_PAD = 1024, 1024 * 1024
+CONTENT_TYPES = ("text/plain", "text/xml", "application/octet-stream", "application/x-www-form-urlencoded",
+                 "application/x-www-form-urlencoded; charset=utf-8", "application/json",
+                 "application/json; charset=utf-8")
 MAX_PLUGINS_PER_AUTHOR = 50  # the maintainer's own folder is exempt
 MIN_BLOCK_TEXT = 8
 TEXT_FIELDS = ("name", "description", "author", "license", "cwe", "id", "version")
@@ -513,16 +523,39 @@ def as_list(value) -> list:
     return value if isinstance(value, list) else []
 
 
-def replacements(plugin: dict) -> Iterable[Tuple[str, Dict[str, str]]]:
-    """(variant id, its replace mapping) for every replace step of a technique plugin."""
-    for variant in as_list(plugin.get("variants")):
-        if not isinstance(variant, dict):
-            continue
-        for step in as_list(variant.get("transforms")):
-            if isinstance(step, dict) and isinstance(step.get("replace"), dict):
-                pairs = {str(k): str(v) for k, v in step["replace"].items() if k is not None and v is not None}
-                if pairs:
-                    yield str(variant.get("id")), pairs
+def replace_steps(variant: dict) -> List[Dict[str, str]]:
+    """A variant's replace mappings, in the order its transforms apply them."""
+    steps = []
+    for step in as_list(variant.get("transforms")):
+        if isinstance(step, dict) and isinstance(step.get("replace"), dict):
+            pairs = {str(k): str(v) for k, v in step["replace"].items() if k not in (None, "") and v is not None}
+            if pairs:
+                steps.append(pairs)
+    return steps
+
+
+def transform_problem(step) -> Optional[str]:
+    """Why one transform step breaks wafmap 1.4.0's rules, or None (the Hub's own check)."""
+    if not isinstance(step, dict) or len(step) != 1:
+        return "each transform is one name and its settings, e.g. {case: alternate}"
+    name, params = next(iter(step.items()))
+    if name not in TRANSFORMS:
+        return f"unknown transform {str(name)[:40]!r} (known: {', '.join(TRANSFORMS)})"
+    if name == "replace":
+        if not isinstance(params, dict) or not params or len(params) > MAX_REPLACE_PAIRS:
+            return f"replace takes 1-{MAX_REPLACE_PAIRS} pairs of literal text"
+        for old, new in params.items():
+            if not isinstance(old, str) or not 1 <= len(old) <= MAX_REPLACE_FROM \
+                    or not isinstance(new, str) or len(new) > MAX_REPLACE_TO:
+                return (f"replace pairs are text: 1-{MAX_REPLACE_FROM} characters replaced by at most "
+                        f"{MAX_REPLACE_TO}")
+    if name == "pad_body":
+        size = params.get("bytes") if isinstance(params, dict) and set(params) == {"bytes"} else params
+        if isinstance(size, bool) or not isinstance(size, int) or not MIN_PAD <= size <= MAX_PAD:
+            return f"pad_body takes {MIN_PAD} to {MAX_PAD} bytes"
+    if name == "content_type" and params not in CONTENT_TYPES:
+        return "content_type must be one of: " + ", ".join(CONTENT_TYPES)
+    return None
 
 
 def apply_replace(text: str, pairs: Dict[str, str]) -> str:
@@ -531,13 +564,25 @@ def apply_replace(text: str, pairs: Dict[str, str]) -> str:
     return re.sub(pattern, lambda m: pairs[m.group(0)], text)
 
 
+def decodings(text: str) -> List[str]:
+    """The text and each percent-decoding of it, up to three layers (what a target may decode)."""
+    out = [text]
+    for _ in range(3):
+        decoded = urllib.parse.unquote(out[-1])
+        if decoded == out[-1]:
+            break
+        out.append(decoded)
+    return out
+
+
 def text_problems(text: str) -> Tuple[Set[str], Set[str]]:
     """(errors, warnings) of the payload rules for one text: destructive content and real hosts."""
     errors: Set[str] = set()
-    flat = re.sub(r"[+\t\r\n]", " ", SQL_COMMENT_RE.sub(" ", urllib.parse.unquote(text)))
-    for pattern, what in DESTRUCTIVE:
-        if pattern.search(text) or pattern.search(flat):
-            errors.add(what)
+    for form in decodings(text):
+        flat = re.sub(r"[+\t\r\n]", " ", SQL_COMMENT_RE.sub(" ", form))
+        for pattern, what in DESTRUCTIVE:
+            if pattern.search(form) or pattern.search(flat):
+                errors.add(what)
     host_errors, warnings = host_findings(text)
     return errors | host_errors, warnings
 
@@ -562,19 +607,38 @@ def check_technique(path: str, plugin: dict, report: Report, attack_texts: Itera
     if len(variants) > MAX_VARIANTS:
         report.error(path, f"has {len(variants)} variants; the Hub allows at most {MAX_VARIANTS} per plugin")
     attack_texts = [a for a in attack_texts if technique_applies(plugin.get("applies_to"), a)]
-    for vid, pairs in replacements(plugin):
-        for old, new in pairs.items():
-            if hidden_characters(old) or hidden_characters(new):
-                report.error(path, f"variant '{vid}' replaces or adds control or invisible characters")
-            errors, warnings = text_problems(new)
-            for message in sorted(errors):
-                report.error(path, f"variant '{vid}' adds text that {message}")
-            for message in ([] if errors else sorted(warnings)):
-                report.warning(path, f"variant '{vid}' {message}")
-        # What the replacement makes of each Hub payload: only problems the payload didn't have before.
+    for variant in variants:
+        if not isinstance(variant, dict):
+            report.error(path, "each variant is a mapping with an id and transforms")
+            continue
+        vid = str(variant.get("id"))[:64]
+        steps = variant.get("transforms")
+        if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_TRANSFORMS:
+            report.error(path, f"variant '{vid}' needs 1-{MAX_TRANSFORMS} transforms")
+            continue
+        broken = [problem for problem in map(transform_problem, steps) if problem]
+        if broken:
+            report.error(path, f"variant '{vid}': {broken[0]}")
+            continue
+        chain = replace_steps(variant)
+        for pairs in chain:
+            for old, new in pairs.items():
+                if hidden_characters(old) or hidden_characters(new):
+                    report.error(path, f"variant '{vid}' replaces or adds control or invisible characters")
+                errors, warnings = text_problems(new)
+                for message in sorted(errors):
+                    report.error(path, f"variant '{vid}' adds text that {message}")
+                for message in ([] if errors else sorted(warnings)):
+                    report.warning(path, f"variant '{vid}' {message}")
+        if not chain:
+            continue
+        # What the whole chain of replacements makes of each Hub payload, in order (each step works on
+        # the last one's output): only problems the payload didn't have before.
         found: Set[str] = set()
         for attack in attack_texts:
-            changed = apply_replace(attack["text"], pairs)
+            changed = attack["text"]
+            for pairs in chain:
+                changed = apply_replace(changed, pairs)
             if changed == attack["text"]:
                 continue
             new_errors = text_problems(changed)[0] - text_problems(attack["text"])[0]
@@ -713,6 +777,11 @@ def run_validator(root: Path, report: Report) -> None:
             targets = [str((root / rel).resolve()) for rel in files if rel not in skipped]
             print(f"note     {len(skipped)} technique plugin(s) not passed to this wafmap's validator "
                   "(it predates them); the Hub's own technique rules still apply")
+            # Fail closed for outside contributions: they wait for full engine validation.
+            for rel in skipped:
+                if len(rel.parts) == 3 and rel.parts[1] != OFFICIAL:
+                    report.error(str(rel), "community technique plugins are accepted once the Hub's checks run "
+                                           "wafmap 1.4.0, which validates them fully; please wait for that release")
     with tempfile.TemporaryDirectory() as neutral:
         result = subprocess.run([sys.executable, "-I", "-m", "wafmap.cli", "plugins", "validate", "--strict", *targets],
                                 cwd=neutral, capture_output=True, text=True, env={**os.environ, "NO_COLOR": "1"})

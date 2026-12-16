@@ -976,7 +976,10 @@ def test_old_clients_still_read_an_index_with_techniques(tmp_path):
     sign.new_key(tmp_path / "k.pem", b"correct horse battery")
     sign.sign(tmp_path / "site", sign.load_key(tmp_path / "k.pem", b"correct horse battery"))
     parsed = updates.parse_index((tmp_path / "site" / "index.json").read_bytes())
-    assert [e.path for e in parsed.entries] == ["plugins/alice/sample-plugin.yaml"]
+    # 1.2 and 1.3 list only the plugins; 1.4 also reads the techniques, from their own folder.
+    assert [e.path for e in parsed.entries if not e.path.startswith("techniques/")] == ["plugins/alice/sample-plugin.yaml"]
+    assert [e.path for e in parsed.entries if e.path.startswith("techniques/")] in (
+        [], ["techniques/wafmap/sample-technique.yaml"])
 
 
 def test_signing_checks_technique_files_too(tmp_path):
@@ -994,3 +997,49 @@ def test_signing_checks_technique_files_too(tmp_path):
     (tmp_path / "site" / "index.json").write_text(json.dumps(index), encoding="utf-8")
     with pytest.raises(SystemExit, match="isn't a technique plugin"):
         sign.sign(tmp_path / "site", key)
+
+
+def test_a_chain_of_replacements_is_checked_as_a_whole(tmp_path, capsys):
+    # Each step alone is harmless; the second works on the first's output and completes DROP TABLE.
+    variants = ("\n  - id: chained\n    transforms:\n      - replace: {\"'\": \"'; DR\"}"
+                "\n      - replace: {\"DR\": \"DROP\"}")
+    files = {"plugins/alice/sample-plugin.yaml": plugin(payload="' TABLE users --"),
+             "plugins/alice/sample-technique.yaml": technique(variants=variants)}
+    assert run_check(repo(tmp_path, files)).errors == 1
+    assert "variant 'chained' turns payload 'sample-plugin/one' into one that drops a database object" in \
+        capsys.readouterr().out
+
+
+def test_double_encoded_replacement_text_is_decoded_first(tmp_path, capsys):
+    variants = "\n  - id: hidden\n    transforms:\n      - replace: {\"x\": \"%2564rop table users\"}"
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(variants=variants)})
+    assert run_check(root).errors >= 1
+    assert "drops a database object" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("step, message", [
+    ("{rot13: {}}", "unknown transform"),
+    ("{pad_body: 4096000}", "pad_body takes"),
+    ("{pad_body: {bytes: 10}}", "pad_body takes"),
+    ("{content_type: text/html}", "content_type must be one of"),
+    ("{replace: {}}", "replace takes"),
+])
+def test_the_hub_holds_transforms_to_wafmaps_rules(tmp_path, capsys, step, message):
+    variants = f"\n  - id: bad\n    transforms:\n      - {step}"
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(variants=variants)})
+    assert run_check(root).errors >= 1
+    assert message in capsys.readouterr().out
+
+
+def test_community_techniques_wait_for_a_validator_that_knows_them(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(check, "validator_knows_techniques", lambda: False)
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(),
+                           "plugins/wafmap/official-technique.yaml": technique(id="official-technique",
+                                                                                author="wafmap", name="OFFICIAL_T"),
+                           "plugins/alice/sample-plugin.yaml": plugin()})
+    report = check.Report()
+    report.actions = False
+    check.run_validator(root, report)
+    out = capsys.readouterr().out
+    assert report.errors == 1 and "plugins/alice/sample-technique.yaml: community technique plugins" in out
+    assert "official-technique.yaml: community" not in out
