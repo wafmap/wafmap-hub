@@ -563,21 +563,15 @@ def transform_problem(step) -> Optional[str]:
     return None
 
 
-def apply_replace(text: str, pairs: Dict[str, str], any_case: bool = False) -> str:
-    """What wafmap's replace transform makes of text: one pass, longest match first, literal.
-    any_case matches the keys in any letter case (after a case change the Hub can't predict); the
-    keys are then ASCII and distinct in any case (scrambled_replace_problem), so each match has one
-    replacement."""
+def apply_replace(text: str, pairs: Dict[str, str]) -> str:
+    """What wafmap's replace transform makes of text: one pass, longest match first, literal."""
     pattern = "|".join(re.escape(old) for old in sorted(pairs, key=len, reverse=True))
-    if not any_case:
-        return re.sub(pattern, lambda m: pairs[m.group(0)], text)
-    folded = {old.lower(): new for old, new in pairs.items()}
-    return re.sub(pattern, lambda m: folded[m.group(0).lower()], text, flags=re.IGNORECASE | re.ASCII)
+    return re.sub(pattern, lambda m: pairs[m.group(0)], text)
 
 
 def scrambled_replace_problem(variant: dict) -> Optional[str]:
-    """After a scrambled case, the Hub checks replacements in any letter case. That is only exact
-    when every later replace key is ASCII and no two keys of a step differ only in letter case."""
+    """A replace after a scrambled case: what it matches depends on a seed per payload and on how
+    Unicode changes letter case, so the Hub can't check what it sends. Refused."""
     scrambled = False
     for step in as_list(variant.get("transforms")):
         if not isinstance(step, dict) or len(step) != 1:
@@ -586,19 +580,15 @@ def scrambled_replace_problem(variant: dict) -> Optional[str]:
         mode = params.get("mode") if isinstance(params, dict) else params
         if name == "case":
             scrambled = scrambled or mode not in ("upper", "lower", "alternate")
-        elif name == "replace" and scrambled and isinstance(params, dict):
-            keys = [str(k) for k in params]
-            if not all(k.isascii() for k in keys) or len({k.lower() for k in keys}) != len(keys):
-                return ("after a scrambled case, replace keys must be ASCII and differ by more than "
-                        "letter case")
+        elif name == "replace" and scrambled:
+            return "can't replace text after a scrambled case: put the replace first"
     return None
 
 
 def apply_value_chain(text: str, variant: dict) -> str:
     """What wafmap's text changes (case, replace, html_entities) make of text, in the variant's order,
-    as wafmap 1.4.0 does them. A scrambled case depends on a seed per payload, so replacements after
-    it match their text in any letter case: the Hub checks at least every result wafmap could send."""
-    any_case = False
+    as wafmap 1.4.0 does them. A scrambled case changes letters only (destructive and host rules
+    ignore case), and no replace may follow it (scrambled_replace_problem), so it is left out."""
     for step in as_list(variant.get("transforms")):
         if not isinstance(step, dict) or len(step) != 1:
             continue
@@ -618,12 +608,10 @@ def apply_value_chain(text: str, variant: dict) -> str:
                     else:
                         out.append(ch)
                 text = "".join(out)
-            else:
-                any_case = True
         elif name == "replace" and isinstance(params, dict):
             pairs = {str(k): str(v) for k, v in params.items() if k not in (None, "") and v is not None}
             if pairs:
-                text = apply_replace(text, pairs, any_case)
+                text = apply_replace(text, pairs)
         elif name == "html_entities":
             form = params.get("form") if isinstance(params, dict) else params
             text = "".join(ch if ch.isascii() and ch.isalnum() else

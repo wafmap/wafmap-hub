@@ -139,7 +139,7 @@ variants:
 
 The transforms are wafmap's own, so a technique holds data only:
 
-- **Text changes**, first: `case` (upper, lower, alternate, scrambled), `replace` (literal text, at most 20 pairs) and `html_entities` (decimal or hex).
+- **Text changes**, first: `case` (upper, lower, alternate, scrambled), `replace` (literal text, at most 20 pairs) and `html_entities` (decimal or hex). A `replace` can't come after a scrambled `case`, because what it would match can't be checked.
 - **One encoding** at most, after them: `percent_encode`, `double_percent_encode` or `percent_u`.
 - **Request changes:** `placement` (query, form, json, multipart), `duplicate_param`, `content_type` (from a fixed list) and `pad_body` (1 KB to 1 MB of harmless padding before the payload).
 

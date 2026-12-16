@@ -1075,10 +1075,10 @@ def test_an_encoded_host_in_replacement_text_is_found(tmp_path, capsys, host):
     assert "contacts the host 'evil.com'" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("case", ["upper", "{mode: upper}", "scrambled"])
+@pytest.mark.parametrize("case", ["upper", "{mode: upper}"])
 def test_replacements_after_a_case_change_are_simulated(tmp_path, capsys, case):
     # The replace key only matches the upper-cased payload; with the case step simulated, the
-    # combination is caught (with scrambled, the key matches in any letter case).
+    # combination is caught.
     variants = (f"\n  - id: cased\n    transforms:\n      - case: {case}"
                 "\n      - replace: {\"' T\": \"'; DROP T\"}")
     files = {"plugins/alice/sample-plugin.yaml": plugin(payload="' table users --"),
@@ -1093,12 +1093,12 @@ def test_the_simulated_chain_matches_wafmaps_text_changes():
     assert check.apply_value_chain("' or 1", variant) == "&#x27;&#x20;oR&#x20;1"
 
 
-@pytest.mark.parametrize("pairs", ['{"Or": "x", "oR": "y"}', '{"\\u00df": "x"}'])
-def test_after_a_scrambled_case_replace_keys_must_be_checkable(tmp_path, capsys, pairs):
+@pytest.mark.parametrize("pairs", ['{"Or": "x", "oR": "y"}', '{"\\u00df": "x"}', '{"S": "x"}'])
+def test_no_replace_after_a_scrambled_case(tmp_path, capsys, pairs):
     variants = f"\n  - id: scrambled\n    transforms:\n      - case: scrambled\n      - replace: {pairs}"
     root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(variants=variants)})
     assert run_check(root).errors >= 1
-    assert "after a scrambled case, replace keys must be ASCII" in capsys.readouterr().out
+    assert "can't replace text after a scrambled case" in capsys.readouterr().out
     # The same keys before the case change, or after a predictable one, are fine.
     for case in ("upper", None):
         steps = f"\n      - case: {case}" if case else ""
