@@ -1091,3 +1091,17 @@ def test_replacements_after_a_case_change_are_simulated(tmp_path, capsys, case):
 def test_the_simulated_chain_matches_wafmaps_text_changes():
     variant = {"transforms": [{"case": "alternate"}, {"replace": {"Or": "oR"}}, {"html_entities": {"form": "hex"}}]}
     assert check.apply_value_chain("' or 1", variant) == "&#x27;&#x20;oR&#x20;1"
+
+
+@pytest.mark.parametrize("pairs", ['{"Or": "x", "oR": "y"}', '{"\\u00df": "x"}'])
+def test_after_a_scrambled_case_replace_keys_must_be_checkable(tmp_path, capsys, pairs):
+    variants = f"\n  - id: scrambled\n    transforms:\n      - case: scrambled\n      - replace: {pairs}"
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(variants=variants)})
+    assert run_check(root).errors >= 1
+    assert "after a scrambled case, replace keys must be ASCII" in capsys.readouterr().out
+    # The same keys before the case change, or after a predictable one, are fine.
+    for case in ("upper", None):
+        steps = f"\n      - case: {case}" if case else ""
+        ok = f"\n  - id: fine\n    transforms:{steps}\n      - replace: {pairs}"
+        assert run_check(repo(tmp_path / str(case), {"plugins/alice/sample-technique.yaml":
+                                                     technique(variants=ok)})).errors == 0
