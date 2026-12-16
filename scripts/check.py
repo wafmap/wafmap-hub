@@ -563,10 +563,51 @@ def transform_problem(step) -> Optional[str]:
     return None
 
 
-def apply_replace(text: str, pairs: Dict[str, str]) -> str:
-    """What wafmap's replace transform makes of text: one pass, longest match first, literal."""
+def apply_replace(text: str, pairs: Dict[str, str], any_case: bool = False) -> str:
+    """What wafmap's replace transform makes of text: one pass, longest match first, literal.
+    any_case matches the keys in any letter case (after a case change the Hub can't predict)."""
     pattern = "|".join(re.escape(old) for old in sorted(pairs, key=len, reverse=True))
-    return re.sub(pattern, lambda m: pairs[m.group(0)], text)
+    if not any_case:
+        return re.sub(pattern, lambda m: pairs[m.group(0)], text)
+    folded = {old.casefold(): new for old, new in pairs.items()}
+    return re.sub(pattern, lambda m: folded.get(m.group(0).casefold(), m.group(0)), text, flags=re.IGNORECASE)
+
+
+def apply_value_chain(text: str, variant: dict) -> str:
+    """What wafmap's text changes (case, replace, html_entities) make of text, in the variant's order,
+    as wafmap 1.4.0 does them. A scrambled case depends on a seed per payload, so replacements after
+    it match their text in any letter case: the Hub checks at least every result wafmap could send."""
+    any_case = False
+    for step in as_list(variant.get("transforms")):
+        if not isinstance(step, dict) or len(step) != 1:
+            continue
+        name, params = next(iter(step.items()))
+        mode = params.get("mode") if isinstance(params, dict) else params
+        if name == "case":
+            if mode == "upper":
+                text = text.upper()
+            elif mode == "lower":
+                text = text.lower()
+            elif mode == "alternate":
+                out, upper = [], True
+                for ch in text:
+                    if ch.isalpha():
+                        out.append(ch.upper() if upper else ch.lower())
+                        upper = not upper
+                    else:
+                        out.append(ch)
+                text = "".join(out)
+            else:
+                any_case = True
+        elif name == "replace" and isinstance(params, dict):
+            pairs = {str(k): str(v) for k, v in params.items() if k not in (None, "") and v is not None}
+            if pairs:
+                text = apply_replace(text, pairs, any_case)
+        elif name == "html_entities":
+            form = params.get("form") if isinstance(params, dict) else params
+            text = "".join(ch if ch.isascii() and ch.isalnum() else
+                           (f"&#x{ord(ch):x};" if form == "hex" else f"&#{ord(ch)};") for ch in text)
+    return text
 
 
 def decode_once(text: str) -> str:
@@ -590,6 +631,7 @@ def decodings(text: str) -> Optional[List[str]]:
 def text_problems(text: str) -> Tuple[Set[str], Set[str]]:
     """(errors, warnings) of the payload rules for one text: destructive content and real hosts."""
     errors: Set[str] = set()
+    warnings: Set[str] = set()
     forms = decodings(text)
     if forms is None:
         return {f"is encoded more than {MAX_DECODE_ROUNDS} times over, too deep to check"}, set()
@@ -598,8 +640,11 @@ def text_problems(text: str) -> Tuple[Set[str], Set[str]]:
         for pattern, what in DESTRUCTIVE:
             if pattern.search(form) or pattern.search(flat):
                 errors.add(what)
-    host_errors, warnings = host_findings(text)
-    return errors | host_errors, warnings
+        # Hosts too, in every decoded form: an encoded host is still contacted once decoded.
+        host_errors, host_warnings = host_findings(form)
+        errors |= host_errors
+        warnings |= host_warnings
+    return errors, warnings
 
 
 def check_technique(path: str, plugin: dict, report: Report, attack_texts: Iterable[dict]) -> None:
@@ -654,13 +699,12 @@ def check_technique(path: str, plugin: dict, report: Report, attack_texts: Itera
                     report.warning(path, f"variant '{vid}' {message}")
         if not chain:
             continue
-        # What the whole chain of replacements makes of each Hub payload, in order (each step works on
-        # the last one's output): only problems the payload didn't have before.
+        # What the variant's whole chain of text changes makes of each Hub payload, in order (case,
+        # replace and html_entities, each on the last one's output): only problems the payload
+        # didn't have before.
         found: Set[str] = set()
         for attack in attack_texts:
-            changed = attack["text"]
-            for pairs in chain:
-                changed = apply_replace(changed, pairs)
+            changed = apply_value_chain(attack["text"], variant)
             if changed == attack["text"]:
                 continue
             new_errors = text_problems(changed)[0] - text_problems(attack["text"])[0]

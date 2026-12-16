@@ -1061,3 +1061,33 @@ def test_replacement_text_is_decoded_every_way_a_target_might(tmp_path, capsys, 
 
 def test_text_encoded_too_deeply_to_check_is_refused():
     assert check.text_problems("%" + "25" * 12 + "41")[0] == {"is encoded more than 10 times over, too deep to check"}
+
+
+@pytest.mark.parametrize("host", [
+    "http://%65vil.com/",                         # percent-encoded
+    "http://&#101;vil.com/",                      # an HTML character reference
+    "http://%2565vil.com/",                       # percent-encoded twice
+])
+def test_an_encoded_host_in_replacement_text_is_found(tmp_path, capsys, host):
+    variants = f"\n  - id: hidden\n    transforms:\n      - replace: {{\" \": \" {host} \"}}"
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(variants=variants)})
+    assert run_check(root).errors >= 1
+    assert "contacts the host 'evil.com'" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", ["upper", "{mode: upper}", "scrambled"])
+def test_replacements_after_a_case_change_are_simulated(tmp_path, capsys, case):
+    # The replace key only matches the upper-cased payload; with the case step simulated, the
+    # combination is caught (with scrambled, the key matches in any letter case).
+    variants = (f"\n  - id: cased\n    transforms:\n      - case: {case}"
+                "\n      - replace: {\"' T\": \"'; DROP T\"}")
+    files = {"plugins/alice/sample-plugin.yaml": plugin(payload="' table users --"),
+             "plugins/alice/sample-technique.yaml": technique(variants=variants)}
+    assert run_check(repo(tmp_path, files)).errors == 1
+    assert "variant 'cased' turns payload 'sample-plugin/one' into one that drops a database object" in \
+        capsys.readouterr().out
+
+
+def test_the_simulated_chain_matches_wafmaps_text_changes():
+    variant = {"transforms": [{"case": "alternate"}, {"replace": {"Or": "oR"}}, {"html_entities": {"form": "hex"}}]}
+    assert check.apply_value_chain("' or 1", variant) == "&#x27;&#x20;oR&#x20;1"
