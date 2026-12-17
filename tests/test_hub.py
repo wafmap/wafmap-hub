@@ -926,23 +926,13 @@ def test_replacements_are_checked_inside_the_payloads_they_change(tmp_path, caps
     assert run_check(repo(tmp_path / "b", files)).errors == 0
 
 
-def test_an_older_validator_never_sees_technique_files(tmp_path, monkeypatch, capsys):
-    seen = []
-    real_run = subprocess.run
-
-    def spy(args, **kwargs):
-        seen.extend(args)
-        return real_run(args, **kwargs)
-
-    monkeypatch.setattr(check, "validator_knows_techniques", lambda: False)
-    monkeypatch.setattr(check.subprocess, "run", spy)
-    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(),
-                           "plugins/alice/sample-plugin.yaml": plugin()})
+def test_wafmaps_validator_checks_technique_files_too(tmp_path, capsys):
+    bad = technique(variants="\n  - id: bad\n    transforms:\n      - {no_such_transform: {}}")
+    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": bad, "plugins/alice/sample-plugin.yaml": plugin()})
     report = check.Report()
     report.actions = False
     check.run_validator(root, report)
-    assert not any("sample-technique" in str(a) for a in seen) and any("sample-plugin" in str(a) for a in seen)
-    assert "1 technique plugin(s) not passed" in capsys.readouterr().out
+    assert report.errors >= 1 and "plugins/alice/sample-technique.yaml" in capsys.readouterr().out
 
 
 def test_techniques_get_their_own_index_list_pages_and_downloads(tmp_path):
@@ -1031,20 +1021,6 @@ def test_the_hub_holds_transforms_to_wafmaps_rules(tmp_path, capsys, step, messa
     root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(variants=variants)})
     assert run_check(root).errors >= 1
     assert message in capsys.readouterr().out
-
-
-def test_community_techniques_wait_for_a_validator_that_knows_them(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(check, "validator_knows_techniques", lambda: False)
-    root = repo(tmp_path, {"plugins/alice/sample-technique.yaml": technique(),
-                           "plugins/wafmap/official-technique.yaml": technique(id="official-technique",
-                                                                                author="wafmap", name="OFFICIAL_T"),
-                           "plugins/alice/sample-plugin.yaml": plugin()})
-    report = check.Report()
-    report.actions = False
-    check.run_validator(root, report)
-    out = capsys.readouterr().out
-    assert report.errors == 1 and "plugins/alice/sample-technique.yaml: community technique plugins" in out
-    assert "official-technique.yaml: community" not in out
 
 
 @pytest.mark.parametrize("hidden", [

@@ -258,21 +258,6 @@ def kind_of(plugin: dict) -> str:
     return "technique" if "variants" in plugin else "detection"
 
 
-def is_technique_file(root: Path, rel: Path) -> bool:
-    """True when the file parses as a technique plugin (for skipping it in an older validator)."""
-    plugin, _ = load(root, rel)
-    return isinstance(plugin, dict) and kind_of(plugin) == "technique"
-
-
-def validator_knows_techniques() -> bool:
-    """Whether the installed wafmap validates technique plugins (1.4.0 and later)."""
-    try:
-        from wafmap import plugin_schema
-    except ImportError:
-        return False
-    return hasattr(plugin_schema, "technique_findings")
-
-
 def name_key(kind: str, name: str) -> str:
     """Attack categories and vendors are separate name spaces. Within one, names are compared on
     their letters and digits only, so "Cloud flare" or "Cloudflare." can't pose as Cloudflare."""
@@ -291,9 +276,8 @@ def bundled_names() -> Dict[str, str]:
 
     loader.include_downloads = False  # only what ships with wafmap, never this computer's downloads
     names = {}
-    techniques = getattr(loader, "load_evasion_plugins", lambda: [])()
     for kind, plugins in (("attack", loader.load_attack_plugins()), ("detection", loader.load_detection_plugins()),
-                          ("technique", techniques)):
+                          ("technique", loader.load_evasion_plugins())):
         for plugin in plugins:
             if isinstance(plugin, dict) and isinstance(plugin.get("name"), str):
                 names[name_key(kind, plugin["name"])] = plugin["name"]
@@ -846,20 +830,6 @@ def run_validator(root: Path, report: Report) -> None:
     # tree can be imported in place of wafmap. The folder is passed as an absolute path from a
     # neutral working directory; paths in the output are made relative again below.
     targets = [str((root / PLUGINS).resolve())]
-    if not validator_knows_techniques():
-        # The pinned wafmap predates technique plugins and would call them an unknown kind. Until the
-        # pin reaches 1.4.0, technique files get the Hub's own rules only (check_technique).
-        files = plugin_files(root)
-        skipped = [rel for rel in files if is_technique_file(root, rel)]
-        if skipped:
-            targets = [str((root / rel).resolve()) for rel in files if rel not in skipped]
-            print(f"note     {len(skipped)} technique plugin(s) not passed to this wafmap's validator "
-                  "(it predates them); the Hub's own technique rules still apply")
-            # Fail closed for outside contributions: they wait for full engine validation.
-            for rel in skipped:
-                if len(rel.parts) == 3 and rel.parts[1] != OFFICIAL:
-                    report.error(str(rel), "community technique plugins are accepted once the Hub's checks run "
-                                           "wafmap 1.4.0, which validates them fully; please wait for that release")
     with tempfile.TemporaryDirectory() as neutral:
         result = subprocess.run([sys.executable, "-I", "-m", "wafmap.cli", "plugins", "validate", "--strict", *targets],
                                 cwd=neutral, capture_output=True, text=True, env={**os.environ, "NO_COLOR": "1"})
