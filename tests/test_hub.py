@@ -128,7 +128,8 @@ def test_vendor_plugin_rules(tmp_path, capsys, extra, message):
     ("patterns:\n  - header: server\n    regex: \"(a+)+$\"\n", "repeats inside a repetition"),
     ("patterns:\n  - header: server\n    regex: \"(x)\\\\1\"\n", "backreference"),
     ("ip_ranges: [\"10.0.0.0/8\"]\n", "isn't a public network"),
-    ("ip_ranges: [\"8.0.0.0/6\"]\n", "broader than /8"),
+    ("ip_ranges: [\"4.0.0.0/6\"]\n", "broader than /8"),
+    ("ip_ranges: [\"8.0.0.0/6\"]\n", "overlaps 10.0.0.0/8"),
 ])
 def test_unsafe_vendor_signals_fail_wafmaps_validator(tmp_path, extra, message):
     root = repo(tmp_path, {"plugins/alice/some-cdn.yaml": VENDOR + 'references: ["https://x.example/a"]\ntype: cdn\n' + extra})
